@@ -1,0 +1,16 @@
+/.gradle/
+/.idea/
+/.kotlin/
+/.cxx/
+/build/
+/app/build/
+/app/.cxx/
+/app/src/main/assets/index_app.html
+/app/libs/*.aar
+/local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+*.iml
+__pycache__/

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="background">#F2F2F2</color>
+    <color name="panel">#FFFFFF</color>
+    <color name="section">#E5E5E5</color>
+    <color name="accent">#4F8792</color>
+    <color name="text_primary">#333333</color>
+    <color name="text_secondary">#555555</color>
+    <color name="green">#2A9F55</color>
+    <color name="red">#D32F2F</color>
+    <color name="log_bg">#1E1E1E</color>
+    <color name="log_text">#00FF00</color>
+</resources>

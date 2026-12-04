@@ -1,0 +1,3348 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>声吸附检测机器人控制面板 v23.1</title>
+
+  <!--
+    =========================================================
+    XIAO ESP32-S3 声吸附检测机器人网页控制面板
+    ---------------------------------------------------------
+    说明：
+    1. 本文件为前端控制页面 index.html；
+    2. 与后端 main.cpp 通过 HTTP 接口通信；
+    3. 本版采用双列超紧凑布局，文件列表默认折叠，日志区保持常显；
+    =========================================================
+  -->
+
+  <style>
+    /* =========================================================
+       1. 全局样式与页面布局
+       ========================================================= */
+    * {
+      box-sizing: border-box;
+    }
+
+    :root {
+      --control-accent: #4f8792;
+    }
+
+    body {
+      margin: 0;
+      height: 100vh;
+      display: flex;
+      font-family: "Segoe UI", sans-serif;
+      color: #333;
+      background: #f2f2f2;
+    }
+
+    .left {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      background: #000;
+    }
+
+    .left img {
+      width: 100%;
+      height: auto;
+      max-height: 100%;
+      object-fit: contain;
+    }
+
+    .right {
+      width: 420px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+      background: #fff;
+      box-shadow: -2px 0 5px rgba(0, 0, 0, 0.1);
+    }
+
+    .top-image {
+      width: 150px;
+      display: block;
+      margin: 0 auto;
+    }
+
+    .panel-title {
+      margin: 0px 0 4px;
+      font-size: 18px;
+      font-weight: 700;
+      text-align: center;
+    }
+
+    /* =========================================================
+       2. 功能区块基础样式
+       ========================================================= */
+    .section {
+      margin-bottom: 8px;
+      padding: 8px;
+      background: #e5e5e5;
+      border-radius: 10px;
+      box-shadow: 0 2px 4px rgba(0, 0, 0, 0.06);
+    }
+
+    .section h3 {
+      margin: 0 0 5px;
+      font-size: 15px;
+      font-weight: 700;
+      text-align: center;
+      color: #444;
+    }
+
+    .section-header {
+      position: relative;
+      min-height: 20px;
+      margin: 0 0 5px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .section-header h3 {
+      margin: 0;
+      padding: 0;
+      line-height: 1.2;
+    }
+
+    .section-header-side {
+      position: absolute;
+      top: 50%;
+      max-width: 34%;
+      overflow: hidden;
+      color: #555;
+      font-size: 12px;
+      line-height: 1.2;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      transform: translateY(-50%);
+    }
+
+    .section-header-left {
+      left: 0;
+      text-align: left;
+    }
+
+    .section-header-right {
+      right: 0;
+      text-align: right;
+    }
+
+    .robot-title-side {
+      max-width: 34%;
+    }
+
+    /* 机器人控制区右侧电量强调显示 */
+    .section-header-right.robot-title-side {
+      font-weight: 700;
+      color: #333;
+    }
+
+    #batteryPercent {
+      font-weight: 800;
+      color: #1565c0;
+    }
+
+    #batteryPercent.battery-high {
+      color: #1565c0;
+    }
+
+    #batteryPercent.battery-mid {
+      color: #ef8a00;
+    }
+
+    #batteryPercent.battery-low {
+      color: #d32f2f;
+    }
+
+    /* 机器人标题左侧：应变片读数与下拉曲线 */
+    .strain-title-side {
+      overflow: visible;
+      z-index: 60;
+    }
+
+    .strain-details {
+      position: relative;
+      display: inline-block;
+      max-width: 100%;
+      font-weight: 400;
+    }
+
+    .strain-details summary {
+      display: block;
+      max-width: 100%;
+      overflow: hidden;
+      cursor: pointer;
+      color: #555;
+      font-weight: 400;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      list-style: none;
+      user-select: none;
+    }
+
+    .strain-details summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .strain-details summary::marker {
+      content: "";
+    }
+
+    .strain-details[open] summary {
+      color: #1565c0;
+      font-weight: 600;
+    }
+
+    .strain-chart-panel {
+      position: absolute;
+      top: calc(100% + 6px);
+      left: 0;
+      z-index: 90;
+      width: 310px;
+      padding: 8px;
+      border: 1px solid rgba(0, 0, 0, 0.12);
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.98);
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+    }
+
+    .strain-chart-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 5px;
+      color: #444;
+      font-size: 10px;
+      line-height: 1.2;
+    }
+
+    .strain-chart-head-title {
+      font-weight: 600;
+    }
+
+    .strain-chart-count {
+      color: #777;
+      font-size: 9px;
+    }
+
+    #strainChart {
+      display: block;
+      width: 100%;
+      height: 112px;
+      border: 1px solid rgba(0, 0, 0, 0.12);
+      border-radius: 6px;
+      background: transparent;
+    }
+
+    .strain-chart-caption {
+      margin-top: 5px;
+      color: #666;
+      font-size: 10px;
+      line-height: 1.35;
+      text-align: center;
+    }
+
+    .strain-download-link {
+      display: block;
+      margin-top: 5px;
+      padding: 4px 6px;
+      border-radius: 6px;
+      color: var(--control-accent);
+      background: #f0f0f0;
+      font-size: 10px;
+      line-height: 1.2;
+      text-align: center;
+      text-decoration: none;
+    }
+
+    .strain-download-link:hover {
+      color: #fff;
+      background: var(--control-accent);
+    }
+
+    .strain-download-link.disabled {
+      color: #888;
+      background: rgba(0, 0, 0, 0.05);
+      cursor: default;
+      pointer-events: none;
+    }
+
+    .speed-voltage-row,
+    .servo-status-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 6px;
+      font-size: 14px;
+    }
+
+    .speed-label {
+      flex: 1;
+    }
+
+    .voltage-display {
+      white-space: nowrap;
+    }
+
+    /* 图像质量 / 分辨率字号与双列滑条标签保持一致 */
+    .image-config-row,
+    .image-config-row .speed-label,
+    .image-config-row .voltage-display {
+      font-size: 13px;
+      color: #555;
+      font-weight: 500;
+    }
+
+    .image-config-row select {
+      font-size: 13px;
+      font-weight: 400;
+      color: #333;
+    }
+
+    /* OV5640 自动对焦控制 */
+    .focus-control-row {
+      display: grid;
+      grid-template-columns: 1.35fr repeat(3, 1fr);
+      gap: 6px;
+      align-items: stretch;
+      margin: 5px 0 2px;
+    }
+
+    .focus-status-label {
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      overflow: hidden;
+      color: #555;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 1.2;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .focus-status-label span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .focus-btn {
+      width: 100%;
+      min-width: 0;
+      min-height: 28px;
+      padding: 5px 6px;
+      font-size: 12px;
+      line-height: 1.2;
+      white-space: nowrap;
+    }
+
+    /* =========================================================
+       3. 通用滑块与按钮样式
+       ========================================================= */
+    .slider-container {
+      margin-bottom: 6px;
+      font-size: 13px;
+      color: #555;
+    }
+
+    .slider-container label {
+      display: inline-block;
+      margin-bottom: 2px;
+      font-weight: 500;
+    }
+
+    .slider-container input[type="range"] {
+      width: 100%;
+      height: 6px;
+      border-radius: 3px;
+      outline: none;
+      background: #ddd;
+      accent-color: var(--control-accent);
+    }
+
+    .dual-slider-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      align-items: end;
+      margin-bottom: 6px;
+    }
+
+    .dual-slider-item {
+      min-width: 0;
+      margin-bottom: 0;
+    }
+
+    .dual-slider-item label {
+      display: block;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+
+    .control-row,
+    .small-buttons-row,
+    .servo-btn-row {
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin: 5px 0;
+    }
+
+    .servo-btn-row {
+      gap: 6px;
+      margin-top: 6px;
+    }
+
+    button {
+      min-width: 100px;
+      padding: 10px 14px;
+      border: none;
+      border-radius: 6px;
+      font-size: 14px;
+      text-align: center;
+      cursor: pointer;
+      background: #f0f0f0;
+      box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05);
+      transition: background 0.2s ease, color 0.2s ease;
+    }
+
+    button:hover,
+    button.active {
+      background: #2196f3;
+      color: #fff;
+    }
+
+    button.paused {
+      background-color: #2a9f55 !important;
+      color: #fff;
+      font-weight: 700;
+    }
+
+    button.toggled {
+      background-color: #2a9f55 !important;
+      color: #fff;
+      font-weight: 700;
+    }
+
+    .focus-hidden {
+      display: none !important;
+    }
+
+    .small-btn {
+      min-width: 72px;
+      padding: 8px;
+      font-size: 13px;
+    }
+/* =========================================================
+       5. 拍照、录像与 SD 卡文件区样式
+       ========================================================= */
+    .media-control-box {
+      position: relative;
+      margin: 5px 0 2px;
+      padding: 7px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.674);
+    }
+
+    .media-control-header {
+      position: relative;
+      min-height: 20px;
+      margin-bottom: 5px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .media-control-title {
+      margin: 0;
+      padding: 0;
+      font-size: 14px;
+      font-weight: 700;
+      line-height: 1.2;
+      text-align: center;
+      color: #444;
+    }
+
+    .media-title-side {
+      position: absolute;
+      top: 50%;
+      max-width: 39%;
+      overflow: hidden;
+      color: #555;
+      font-size: 12px;
+      line-height: 1.2;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      transform: translateY(-50%);
+    }
+
+    .media-title-left {
+      left: 0;
+      text-align: left;
+    }
+
+    .media-title-right {
+      right: 0;
+      text-align: right;
+    }
+
+    .media-status-row,
+    .media-param-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin: 4px 0 6px;
+      font-size: 13px;
+      color: #555;
+    }
+
+    .media-param-row input {
+      width: 68px;
+      padding: 3px 4px;
+      border: 1px solid #ccc;
+      border-radius: 4px;
+      font-size: 12px;
+    }
+
+    .media-btn-row {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 6px;
+      margin-top: 6px;
+    }
+
+    .media-file-list {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-top: 6px;
+      padding: 6px;
+      max-height: 72px;
+      overflow-y: auto;
+      border-radius: 6px;
+      background: rgba(255, 255, 255, 0.75);
+      font-size: 11px;
+      line-height: 1.45;
+    }
+
+    .media-file-column {
+      min-width: 0;
+    }
+
+    .media-file-title {
+      margin-bottom: 4px;
+      font-weight: 600;
+      color: #444;
+      text-align: center;
+    }
+
+    .media-clear-title {
+      width: 100%;
+      min-width: 0;
+      margin-bottom: 4px;
+      padding: 3px 6px;
+      border-radius: 5px;
+      background: transparent;
+      box-shadow: none;
+      color: #444;
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .media-clear-title .title-hover {
+      display: none;
+    }
+
+    .media-clear-title:hover {
+      background: #d32f2f;
+      color: #fff;
+    }
+
+    .media-clear-title:hover .title-normal {
+      display: none;
+    }
+
+    .media-clear-title:hover .title-hover {
+      display: inline;
+    }
+
+    .media-file-empty {
+      color: #777;
+      text-align: center;
+    }
+
+    .media-file-list a {
+      display: block;
+      color: #1565c0;
+      text-decoration: none;
+      word-break: break-all;
+    }
+
+    .media-file-list a:hover {
+      text-decoration: underline;
+    }
+
+    .media-details {
+      margin-top: 0;
+      font-size: 12px;
+    }
+
+    .media-details summary {
+      min-width: 112px;
+      padding: 8px;
+      border-radius: 6px;
+      cursor: pointer;
+      user-select: none;
+      text-align: center;
+      font-weight: 600;
+      color: #444;
+      background: #f0f0f0;
+      box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05);
+      list-style: none;
+      transition: background 0.2s ease, color 0.2s ease;
+    }
+
+    .media-details summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .media-details summary::marker {
+      content: "";
+    }
+
+    .media-details summary:hover,
+    .media-details[open] summary {
+      background: #2196f3;
+      color: #fff;
+    }
+
+    .media-details-inline {
+      position: relative;
+      display: inline-block;
+      min-width: 112px;
+    }
+
+    .media-details-inline .media-file-list {
+      position: absolute;
+      top: calc(100% + 4px);
+      right: 0;
+      z-index: 30;
+      width: 300px;
+      max-width: calc(100vw - 20px);
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+    }
+
+    /* 媒体按钮行：让拍照、录像、打包下载、文件列表等宽等高 */
+    .media-btn-row > button,
+    .media-btn-row .media-details,
+    .media-btn-row .media-details summary {
+      width: 100%;
+      min-width: 0;
+    }
+
+    .media-btn-row > button,
+    .media-btn-row .media-details summary {
+      min-height: 34px;
+      padding: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 6px;
+      font-size: 13px;
+      line-height: 1.2;
+      text-align: center;
+      white-space: nowrap;
+    }
+
+    .media-btn-row .media-details summary::-webkit-details-marker {
+      display: none;
+    }
+
+    /* =========================================================
+       6. 摄像头提示与日志窗口
+       ========================================================= */
+    #cameraOffMsg {
+      position: absolute;
+      display: none;
+      z-index: 10;
+      color: #fff;
+      font-size: 32px;
+      font-weight: 700;
+      text-align: center;
+      white-space: nowrap;
+      pointer-events: none;
+    }
+
+    #log {
+      flex: 1;
+      min-height:0;
+      height: auto;
+      margin-top: 4px;
+      padding: 7px 8px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      border-radius: 6px;
+      background: #1e1e1e;
+      color: #00ff00;
+      font-family: monospace;
+      font-size: 11px;
+      line-height: 1.35;
+      box-shadow: inset 0 0 4px rgba(0, 0, 0, 0.2);
+    }
+
+    .log-section {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      margin-bottom: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    
+    .log-section-header {
+      flex: 0 0 auto;
+    }
+
+    .log-clear-btn {
+      position: absolute;
+      top: 50%;
+      right: 0;
+      min-width: 46px;
+      padding: 3px 8px;
+      font-size: 11px;
+      line-height: 1.2;
+      transform: translateY(-50%);
+      z-index: 2;
+    }
+
+    ::-webkit-scrollbar {
+      width: 6px;
+    }
+
+    ::-webkit-scrollbar-thumb {
+      border-radius: 3px;
+      background-color: #888;
+    }
+
+    ::-webkit-scrollbar-thumb:hover {
+      background-color: #555;
+    }
+
+    /* =========================================================
+       7. 通用低高度屏幕紧凑模式
+       ========================================================= */
+    @media screen and (max-height: 700px) {
+      .right {
+        padding: 8px 10px;
+      }
+
+      .top-image {
+        width: 90px;
+      }
+
+      .panel-title {
+        margin: 0 0 2px;
+        font-size: 15px;
+      }
+
+      .section {
+        padding: 6px;
+        margin-bottom: 6px;
+        border-radius: 8px;
+      }
+
+      .section h3 {
+        margin-bottom: 3px;
+        font-size: 13px;
+      }
+
+      .section-header {
+        min-height: 17px;
+        margin-bottom: 3px;
+      }
+
+      .section-header h3 {
+        margin: 0;
+      }
+
+      .section-header-side {
+        font-size: 10px;
+      }
+
+      .robot-title-side {
+        max-width: 34%;
+      }
+
+      .speed-voltage-row,
+      .servo-status-row {
+        gap: 6px;
+        margin-bottom: 3px;
+        font-size: 12px;
+      }
+
+      .slider-container {
+        margin-bottom: 2px;
+        font-size: 12px;
+      }
+
+      .slider-container label {
+        margin-bottom: 2px;
+      }
+
+      .dual-slider-row {
+        gap: 6px;
+        margin-bottom: 4px;
+      }
+
+      button {
+        padding: 6px 8px;
+        font-size: 12px;
+      }
+
+      .small-btn {
+        min-width: 62px;
+        padding: 5px 6px;
+        font-size: 11px;
+      }
+
+      .control-row,
+      .small-buttons-row,
+      .servo-btn-row,
+      .media-btn-row {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 5px;
+        margin-top: 3px;
+        margin-bottom: 3px;
+      }
+
+      .media-btn-row > button,
+      .media-btn-row .media-details,
+      .media-btn-row .media-details summary {
+        width: 100%;
+        min-width: 0;
+      }
+
+      .media-btn-row > button,
+      .media-btn-row .media-details summary {
+        min-height: 24px;
+        padding: 5px 6px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 11px;
+        line-height: 1.2;
+      }
+
+      .servo-control-box,
+      .media-control-box {
+        padding: 5px;
+        margin: 4px 0;
+      }
+
+      .servo-control-header,
+      .media-control-header {
+        min-height: 17px;
+        margin-bottom: 3px;
+      }
+
+      .servo-control-title,
+      .media-control-title {
+        margin: 0;
+        font-size: 12px;
+      }
+
+      .servo-title-side {
+        max-width: 34%;
+        font-size: 10px;
+      }
+
+      .media-title-side {
+        max-width: 39%;
+        font-size: 10px;
+      }
+
+      .media-status-row,
+      .media-param-row {
+        margin: 2px 0 4px;
+        font-size: 11px;
+      }
+
+      .media-param-row input {
+        width: 54px;
+        padding: 2px 3px;
+        font-size: 11px;
+      }
+
+      .media-details summary {
+        min-width: 0;
+        padding: 5px 6px;
+        font-size: 11px;
+      }
+
+      .media-details-inline {
+        min-width: 0;
+      }
+
+      .media-details-inline .media-file-list {
+        width: 260px;
+      }
+
+      .media-file-list {
+        max-height: 60px;
+        font-size: 10px;
+      }
+
+      .log-clear-btn {
+        min-width: 42px;
+        padding: 2px 6px;
+        font-size: 10px;
+      }
+
+      #log {
+        flex: 1;
+        min-height: 32px;
+        height: auto;
+        margin-top: 4px;
+        padding: 5px;
+        font-size: 10px;
+      }
+    }
+
+    /* =========================================================
+       8. 854×390 控制器页面超紧凑适配
+       ========================================================= */
+    @media screen and (min-width: 800px) and (max-width: 900px)
+           and (min-height: 350px) and (max-height: 450px) {
+      body {
+        overflow: hidden;
+      }
+
+      .right {
+        width: 340px;
+        height: 100vh;
+        padding: 2px 6px;
+        overflow-y: hidden;
+      }
+
+      .top-image {
+        display: none;
+      }
+
+      .panel-title {
+        margin: 1px 0 2px;
+        font-size: 12px;
+        line-height: 1.05;
+      }
+
+      .section {
+        padding: 2px 4px;
+        margin-bottom: 2px;
+        border-radius: 5px;
+      }
+
+      .section h3 {
+        display: block;
+        margin: 0 0 1px;
+        font-size: 9px;
+        line-height: 1.2;
+      }
+
+      .section-header {
+        min-height: 12px;
+        margin-bottom: 1px;
+      }
+
+      .section-header h3 {
+        margin: 0;
+      }
+
+      .section-header-side {
+        font-size: 8px;
+        line-height: 1.1;
+      }
+
+      .robot-title-side {
+        max-width: 34%;
+      }
+
+      .speed-voltage-row,
+      .servo-status-row {
+        gap: 4px;
+        margin: 0 0 1px;
+        font-size: 9px;
+        line-height: 1.1;
+      }
+
+      .voltage-display select {
+        max-width: 112px;
+        height: 15px;
+        font-size: 9px;
+      }
+
+      .slider-container {
+        margin-bottom: 1px;
+        font-size: 9px;
+        line-height: 1.05;
+      }
+
+      .slider-container label {
+        margin-bottom: 0;
+        line-height: 1.05;
+      }
+
+      .slider-container input[type="range"] {
+        height: 11px;
+        margin: 0;
+      }
+
+      .dual-slider-row {
+        grid-template-columns: 1fr 1fr;
+        gap: 5px;
+        margin-bottom: 1px;
+      }
+
+      .dual-slider-item label {
+        margin-bottom: 0;
+        font-size: 9px;
+      }
+
+      button {
+        min-width: 54px;
+        min-height: 17px;
+        padding: 2px 4px;
+        border-radius: 4px;
+        font-size: 9px;
+        line-height: 1.1;
+        white-space: nowrap;
+      }
+
+      .small-btn,
+      .servo-btn {
+        min-width: 54px;
+        padding: 2px 4px;
+        font-size: 9px;
+      }
+
+      .control-row,
+      .small-buttons-row,
+      .servo-btn-row,
+      .media-btn-row {
+        gap: 3px;
+        margin: 1px 0;
+      }
+
+      .media-btn-row {
+        display: grid;
+        grid-template-columns: repeat(4, 1fr);
+        gap: 3px;
+      }
+
+      .media-btn-row > button,
+      .media-btn-row .media-details,
+      .media-btn-row .media-details summary {
+        width: 100%;
+        min-width: 0;
+      }
+
+      .media-btn-row > button,
+      .media-btn-row .media-details summary {
+        height: 17px;
+        min-height: 17px;
+        padding: 2px 4px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 4px;
+        font-size: 9px;
+        line-height: 13px;
+        text-align: center;
+        white-space: nowrap;
+      }
+
+      .media-control-box,
+      .servo-control-box {
+        padding: 2px 4px;
+        margin: 1px 0;
+        border-radius: 5px;
+      }
+
+      .servo-control-header,
+      .media-control-header {
+        min-height: 12px;
+        margin-bottom: 1px;
+      }
+
+      .servo-control-title,
+      .media-control-title {
+        display: block;
+        margin: 0;
+        font-size: 9px;
+        line-height: 1.1;
+      }
+
+      .servo-title-side {
+        max-width: 34%;
+        font-size: 8px;
+        line-height: 1.1;
+      }
+
+      .media-title-side {
+        max-width: 31%;
+        font-size: 8px;
+        line-height: 1.1;
+      }
+
+      .media-status-row,
+      .media-param-row {
+        gap: 4px;
+        margin: 0 0 1px;
+        font-size: 9px;
+        line-height: 1.1;
+      }
+
+      .media-param-row input {
+        width: 40px;
+        height: 14px;
+        padding: 0 2px;
+        font-size: 9px;
+      }
+
+      .media-details {
+        margin-top: 0;
+        font-size: 9px;
+      }
+
+      .media-details summary {
+        min-width: 0;
+        min-height: 17px;
+        padding: 2px 4px;
+        border-radius: 4px;
+        font-size: 9px;
+        line-height: 13px;
+      }
+
+      .media-details-inline {
+        min-width: 0;
+      }
+
+      .media-details-inline .media-file-list {
+        width: 218px;
+      }
+
+      .media-file-list {
+        grid-template-columns: 1fr 1fr;
+        gap: 3px;
+        max-height: 46px;
+        margin-top: 2px;
+        padding: 3px;
+        font-size: 9px;
+        line-height: 1.2;
+      }
+
+      .media-clear-title {
+        padding: 1px 3px;
+        margin-bottom: 1px;
+        font-size: 9px;
+      }
+
+      .servo-status-row {
+        margin-bottom: 1px;
+      }
+
+      .servo-btn-row {
+        flex-wrap: nowrap;
+      }
+
+      .servo-btn {
+        min-width: 76px;
+        max-width: 78px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .log-section {
+        padding: 1px 4px;
+      }
+
+      .log-clear-btn {
+        min-width: 36px;
+        min-height: 13px;
+        padding: 1px 4px;
+        font-size: 8px;
+      }
+
+      #log {
+        flex: 1;
+        min-height: 0;
+        height: auto;
+        margin-top: 1px;
+        padding: 2px 3px;
+        font-size: 8px;
+        line-height: 1.15;
+      }
+    }
+
+
+
+    /* =========================================================
+       9. 控制按钮等宽网格统一
+       ---------------------------------------------------------
+       说明：
+       1. 图像控制区、机器人控制区、舵机控制区、拍照录像区按钮统一采用四列网格；
+       2. <details><summary> 文件列表按钮与普通 button 保持同宽、同高；
+       3. 该段放在样式表末尾，用于覆盖前面分散定义的按钮宽度。
+       ========================================================= */
+
+    .control-row,
+    .small-buttons-row,
+    .servo-btn-row,
+    .media-btn-row {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+      align-items: stretch;
+      margin: 5px 0;
+    }
+
+    .control-row > button,
+    .small-buttons-row > button,
+    .servo-btn-row > button,
+    .media-btn-row > button,
+    .media-btn-row .media-details,
+    .media-btn-row .media-details summary {
+      width: 100%;
+      min-width: 0;
+      max-width: none;
+    }
+
+    .control-row > button,
+    .small-buttons-row > button,
+    .servo-btn-row > button,
+    .media-btn-row > button,
+    .media-btn-row .media-details summary {
+      min-height: 34px;
+      padding: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 6px;
+      font-size: 13px;
+      line-height: 1.2;
+      text-align: center;
+      white-space: nowrap;
+    }
+
+    .media-btn-row .media-details-inline {
+      min-width: 0;
+    }
+
+    .media-btn-row .media-details summary::-webkit-details-marker {
+      display: none;
+    }
+
+    .media-btn-row .media-details summary::marker {
+      content: "";
+    }
+
+    @media screen and (max-height: 700px) {
+      .control-row,
+      .small-buttons-row,
+      .servo-btn-row,
+      .media-btn-row {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 5px;
+        margin: 3px 0;
+      }
+
+      .control-row > button,
+      .small-buttons-row > button,
+      .servo-btn-row > button,
+      .media-btn-row > button,
+      .media-btn-row .media-details summary {
+        min-height: 24px;
+        padding: 5px 6px;
+        font-size: 11px;
+        line-height: 1.2;
+      }
+
+      .servo-btn {
+        min-width: 0;
+        max-width: none;
+      }
+    }
+
+    @media screen and (min-width: 800px) and (max-width: 900px)
+           and (min-height: 350px) and (max-height: 450px) {
+      .control-row,
+      .small-buttons-row,
+      .servo-btn-row,
+      .media-btn-row {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 3px;
+        margin: 1px 0;
+      }
+
+      .control-row > button,
+      .small-buttons-row > button,
+      .servo-btn-row > button,
+      .media-btn-row > button,
+      .media-btn-row .media-details summary {
+        height: 17px;
+        min-height: 17px;
+        padding: 2px 4px;
+        border-radius: 4px;
+        font-size: 9px;
+        line-height: 13px;
+      }
+
+      .servo-btn {
+        width: 100%;
+        min-width: 0;
+        max-width: none;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+    }
+
+    /* 图像质量 / 分辨率在小屏下同步跟随滑条标签字号 */
+    @media screen and (max-height: 700px) {
+      .image-config-row,
+      .image-config-row .speed-label,
+      .image-config-row .voltage-display,
+      .image-config-row select {
+        font-size: 12px;
+      }
+
+      .focus-control-row {
+        gap: 5px;
+        margin: 3px 0 1px;
+      }
+
+      .focus-status-label {
+        font-size: 10px;
+      }
+
+      .focus-btn {
+        min-height: 24px;
+        padding: 4px 5px;
+        font-size: 10px;
+      }
+    }
+
+    @media screen and (min-width: 800px) and (max-width: 900px)
+           and (min-height: 350px) and (max-height: 450px) {
+      .image-config-row,
+      .image-config-row .speed-label,
+      .image-config-row .voltage-display,
+      .image-config-row select {
+        font-size: 9px;
+        line-height: 1.05;
+      }
+
+      .focus-control-row {
+        grid-template-columns: 1.25fr repeat(3, 1fr);
+        gap: 3px;
+        margin: 1px 0;
+      }
+
+      .focus-status-label {
+        font-size: 8px;
+        line-height: 1.05;
+      }
+
+      .focus-btn {
+        height: 17px;
+        min-height: 17px;
+        padding: 2px 3px;
+        border-radius: 4px;
+        font-size: 8px;
+        line-height: 13px;
+      }
+    }
+
+    /* 应变片曲线下拉面板小屏适配 */
+    @media screen and (max-height: 700px) {
+      .strain-chart-panel {
+        width: 260px;
+        padding: 6px;
+      }
+
+      .strain-chart-head {
+        margin-bottom: 3px;
+        font-size: 9px;
+      }
+
+      .strain-chart-count {
+        font-size: 8px;
+      }
+
+      #strainChart {
+        height: 82px;
+      }
+
+      .strain-chart-caption,
+      .strain-download-link {
+        font-size: 9px;
+      }
+    }
+
+    @media screen and (min-width: 800px) and (max-width: 900px)
+           and (min-height: 350px) and (max-height: 450px) {
+      .strain-chart-panel {
+        width: 216px;
+        padding: 4px;
+      }
+
+      .strain-chart-head {
+        margin-bottom: 2px;
+        font-size: 7px;
+      }
+
+      .strain-chart-count {
+        font-size: 7px;
+      }
+
+      #strainChart {
+        height: 56px;
+        border-radius: 5px;
+      }
+
+      .strain-chart-caption,
+      .strain-download-link {
+        margin-top: 2px;
+        padding: 2px 4px;
+        font-size: 7px;
+        line-height: 1.15;
+      }
+    }
+
+
+    /* 图像控制区标题两侧对焦按钮：仅在识别到 OV5640 AF 时显示 */
+    .focus-hidden {
+      display: none !important;
+    }
+
+    .image-section-header {
+      position: relative;
+      min-height: 18px;
+      margin-bottom: 5px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .image-section-header h3 {
+      margin: 0;
+      line-height: 18px;
+    }
+
+    .image-title-focus-btn {
+      position: absolute;
+      top: 50%;
+      width: 58px !important;
+      min-width: 58px !important;
+      max-width: 58px !important;
+      height: 16px !important;
+      min-height: 16px !important;
+      padding: 0 4px !important;
+      border-radius: 4px;
+      font-size: 9px !important;
+      line-height: 16px !important;
+      box-shadow: none;
+      transform: translateY(-50%);
+    }
+
+    .image-title-focus-left {
+      left: 0;
+    }
+
+    .image-title-focus-right {
+      right: 0;
+    }
+
+    @media screen and (max-height: 700px) {
+      .image-section-header {
+        min-height: 16px;
+        margin-bottom: 3px;
+      }
+
+      .image-section-header h3 {
+        line-height: 16px;
+      }
+
+      .image-title-focus-btn {
+        width: 54px !important;
+        min-width: 54px !important;
+        max-width: 54px !important;
+        height: 14px !important;
+        min-height: 14px !important;
+        padding: 0 3px !important;
+        font-size: 8px !important;
+        line-height: 14px !important;
+      }
+    }
+
+    @media screen and (min-width: 800px) and (max-width: 900px)
+           and (min-height: 350px) and (max-height: 450px) {
+      .image-section-header {
+        min-height: 11px;
+        margin-bottom: 1px;
+      }
+
+      .image-section-header h3 {
+        line-height: 11px;
+      }
+
+      .image-title-focus-btn {
+        width: 44px !important;
+        min-width: 44px !important;
+        max-width: 44px !important;
+        height: 10px !important;
+        min-height: 10px !important;
+        padding: 0 2px !important;
+        border-radius: 3px;
+        font-size: 6.5px !important;
+        line-height: 10px !important;
+      }
+    }
+
+  
+    /* =========================================================
+       10. 1920×1200 显示器专用适配
+       ========================================================= */
+    @media screen and (min-width: 1600px) and (max-width: 2000px)
+           and (min-height: 1000px) and (max-height: 1300px) {
+      body { height: 100vh; overflow: hidden; }
+      .left { min-width: 0; }
+      .right {
+        width: 430px;
+        height: 100vh;
+        padding: 10px 14px;
+        overflow: hidden;
+      }
+      .top-image { width: 120px; }
+      .panel-title { margin: 0 0 5px; font-size: 18px; line-height: 1.15; }
+      .section { flex: 0 0 auto; margin-bottom: 7px; padding: 7px 8px; border-radius: 8px; }
+      .section h3 { margin-bottom: 4px; font-size: 14px; }
+      .section-header { min-height: 18px; margin-bottom: 4px; }
+      .image-config-row,
+      .speed-voltage-row,
+      .slider-container,
+      .media-status-row,
+      .media-param-row { font-size: 12px; }
+      .image-config-row select,
+      .media-param-row input { font-size: 12px; }
+      .slider-container { margin-bottom: 4px; }
+      .dual-slider-row { gap: 7px; margin-bottom: 4px; }
+      .control-row,
+      .small-buttons-row,
+      .media-btn-row { gap: 6px; margin: 4px 0; }
+      .control-row > button,
+      .small-buttons-row > button,
+      .media-btn-row > button,
+      .media-btn-row .media-details summary {
+        min-height: 30px;
+        padding: 6px;
+        font-size: 12px;
+      }
+      .media-control-box { margin: 4px 0 1px; padding: 6px; }
+      .media-control-header { min-height: 18px; margin-bottom: 4px; }
+      .media-control-title { font-size: 13px; }
+      .media-title-side { font-size: 11px; }
+      .media-param-row { margin: 3px 0 5px; }
+      .media-param-row input { width: 58px; padding: 2px 3px; }
+      .media-file-list { width: 285px; max-height: 140px; font-size: 10px; }
+      .image-title-focus-btn {
+        width: 56px !important;
+        min-width: 56px !important;
+        max-width: 56px !important;
+        height: 15px !important;
+        min-height: 15px !important;
+        font-size: 8.5px !important;
+        line-height: 15px !important;
+      }
+      .log-section { flex: 1 1 auto; min-height: 110px; margin-bottom: 0; }
+      #log {
+        flex: 1 1 auto;
+        min-height: 0;
+        height: auto;
+        font-size: 10px;
+        line-height: 1.3;
+      }
+      .log-clear-btn {
+        min-width: 36px !important;
+        height: 20px !important;
+        padding: 0 4px !important;
+        font-size: 9px !important;
+        line-height: 20px !important;
+      }
+    }
+
+    /* =========================================================
+       11. 手机端通用适配：仍保持左右布局
+       ========================================================= */
+    @media screen and (max-width: 767px) {
+      html, body { width: 100%; height: 100%; overflow: hidden; }
+      body { display: flex; flex-direction: row; }
+
+      .left {
+        flex: 1 1 46%;
+        width: 46%;
+        min-width: 0;
+        height: 100%;
+      }
+      .left img {
+        width: 100%;
+        height: 100%;
+        max-height: none;
+        object-fit: contain;
+      }
+
+      .right {
+        flex: 0 0 54%;
+        width: 54%;
+        min-width: 0;
+        height: 100%;
+        padding: 5px 6px;
+        overflow-x: hidden;
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+      }
+
+      .top-image { width: 72px; }
+      .panel-title { margin: 0 0 3px; font-size: 12px; line-height: 1.1; }
+
+      .section { margin-bottom: 4px; padding: 4px 5px; border-radius: 6px; }
+      .section h3 { margin-bottom: 2px; font-size: 10px; line-height: 1.15; }
+      .section-header { min-height: 14px; margin-bottom: 2px; }
+
+      .section-header-side,
+      .media-title-side { font-size: 8px; }
+      .robot-title-side { max-width: 36%; }
+
+      .image-config-row,
+      .image-config-row .speed-label,
+      .image-config-row .voltage-display,
+      .image-config-row select,
+      .speed-voltage-row,
+      .slider-container,
+      .media-status-row,
+      .media-param-row {
+        font-size: 9px;
+        line-height: 1.1;
+      }
+
+      .image-config-row { gap: 3px; margin-bottom: 2px; }
+      .image-config-row .speed-label { min-width: 0; }
+      .image-config-row .voltage-display { margin-left: 0; }
+      .image-config-row select { max-width: 118px; height: 18px; padding: 0; }
+
+      .slider-container { margin-bottom: 2px; }
+      .slider-container label { margin-bottom: 0; }
+      .slider-container input[type="range"] { height: 12px; margin: 0; }
+
+      .dual-slider-row {
+        grid-template-columns: 1fr 1fr;
+        gap: 4px;
+        margin-bottom: 2px;
+      }
+      .dual-slider-item label { font-size: 9px; }
+
+      .control-row,
+      .small-buttons-row,
+      .media-btn-row {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 3px;
+        margin: 2px 0;
+      }
+
+      .control-row > button,
+      .small-buttons-row > button,
+      .media-btn-row > button,
+      .media-btn-row .media-details summary {
+        width: 100%;
+        min-width: 0;
+        min-height: 25px;
+        padding: 3px 2px;
+        border-radius: 4px;
+        font-size: 8.5px;
+        line-height: 1.1;
+        white-space: nowrap;
+      }
+
+      .media-control-box { margin: 3px 0 1px; padding: 4px; border-radius: 5px; }
+      .media-control-header { min-height: 14px; margin-bottom: 2px; }
+      .media-control-title { font-size: 9px; }
+      .media-title-side { max-width: 32%; }
+      .media-param-row { gap: 4px; margin: 1px 0 3px; }
+      .media-param-row input { width: 42px; height: 18px; padding: 0 2px; font-size: 9px; }
+
+      .media-details-inline .media-file-list {
+        right: 0;
+        width: min(240px, 90vw);
+        max-height: 120px;
+      }
+      .media-file-list { gap: 4px; padding: 4px; font-size: 9px; line-height: 1.25; }
+      .media-clear-title { padding: 2px 3px; margin-bottom: 2px; font-size: 9px; }
+
+      .image-section-header { min-height: 13px; margin-bottom: 2px; }
+      .image-section-header h3 { line-height: 13px; }
+      .image-title-focus-btn {
+        width: 45px !important;
+        min-width: 45px !important;
+        max-width: 45px !important;
+        height: 12px !important;
+        min-height: 12px !important;
+        padding: 0 2px !important;
+        font-size: 7px !important;
+        line-height: 12px !important;
+      }
+
+      #cameraOffMsg { font-size: 18px; }
+
+      .log-section { min-height: 78px; margin-bottom: 0; }
+      #log {
+        min-height: 56px;
+        max-height: 110px;
+        padding: 4px;
+        font-size: 8px;
+        line-height: 1.2;
+      }
+      .log-clear-btn {
+        min-width: 32px !important;
+        width: 32px !important;
+        height: 18px !important;
+        padding: 0 3px !important;
+        font-size: 8px !important;
+        line-height: 18px !important;
+        right: 4px !important;
+      }
+    }
+
+    /* 手机横屏 */
+    @media screen and (max-width: 932px) and (max-height: 500px)
+           and (orientation: landscape) {
+      .left { flex-basis: 58%; width: 58%; }
+      .right { flex-basis: 42%; width: 42%; padding: 2px 5px; }
+      .top-image { display: none; }
+      .panel-title { margin: 1px 0 2px; font-size: 11px; }
+      .section { margin-bottom: 2px; padding: 2px 4px; }
+      .section h3 { font-size: 9px; }
+      .section-header { min-height: 12px; margin-bottom: 1px; }
+
+      .image-config-row,
+      .image-config-row .speed-label,
+      .image-config-row .voltage-display,
+      .image-config-row select,
+      .speed-voltage-row,
+      .slider-container,
+      .media-status-row,
+      .media-param-row { font-size: 8px; }
+
+      .slider-container input[type="range"] { height: 10px; }
+
+      .control-row,
+      .small-buttons-row,
+      .media-btn-row { gap: 2px; margin: 1px 0; }
+
+      .control-row > button,
+      .small-buttons-row > button,
+      .media-btn-row > button,
+      .media-btn-row .media-details summary {
+        min-height: 19px;
+        padding: 2px;
+        font-size: 7.5px;
+      }
+
+      .media-control-box { margin: 1px 0; padding: 2px 3px; }
+      .media-control-header { min-height: 12px; margin-bottom: 1px; }
+      .media-control-title,
+      .media-title-side { font-size: 7.5px; }
+      .media-param-row { margin-bottom: 1px; }
+      .media-param-row input { width: 35px; height: 15px; font-size: 8px; }
+
+      .image-title-focus-btn {
+        width: 42px !important;
+        min-width: 42px !important;
+        max-width: 42px !important;
+        height: 10px !important;
+        min-height: 10px !important;
+        font-size: 6.5px !important;
+        line-height: 10px !important;
+      }
+
+      .log-section { min-height: 48px; }
+      #log { min-height: 34px; max-height: 70px; padding: 2px 3px; font-size: 7px; }
+    }
+
+    /* 手机竖屏：仍保持左右布局，但给右侧更多空间 */
+    @media screen and (max-width: 600px) and (orientation: portrait) {
+      .left { flex-basis: 40%; width: 40%; }
+      .right { flex-basis: 60%; width: 60%; }
+      .top-image { width: 64px; }
+      .panel-title { font-size: 11px; }
+      .media-details-inline .media-file-list { width: min(220px, 94vw); }
+    }
+
+
+    /* 竖屏手机专用视频容器：默认隐藏 */
+    .mobile-video-slot {
+      display: none;
+    }
+
+    @media screen and (max-width: 600px) and (orientation: portrait) {
+      /* 竖屏时不再保留左侧独立视频栏 */
+      .left {
+        display: none;
+      }
+
+      .right {
+        flex: 1 1 100%;
+        width: 100%;
+        height: 100%;
+        padding: 5px 7px;
+        overflow-x: hidden;
+        overflow-y: auto;
+      }
+
+      /* 竖屏手机：日志区改成“视频在上 + 日志在下” */
+      .log-section {
+        display: flex;
+        flex: 0 0 auto;
+        min-height: 0;
+        padding: 5px;
+        margin-bottom: 0;
+        flex-direction: column;
+        background: #e5e5e5;
+        overflow: hidden;
+      }
+
+      .mobile-video-slot {
+        position: relative;
+        display: flex;
+        width: 100%;
+        min-height: 180px;
+        max-height: 36vh;
+        aspect-ratio: 4 / 3;
+        margin-bottom: 5px;
+        align-items: center;
+        justify-content: center;
+        overflow: hidden;
+        border-radius: 6px;
+        background: #000;
+      }
+
+      .log-section-header {
+        display: flex !important;
+        flex: 0 0 auto;
+        min-height: 16px;
+        margin: 0 0 3px;
+      }
+
+      #log {
+        display: block !important;
+        flex: 0 0 auto;
+        height: 72px;
+        min-height: 72px;
+        max-height: 72px;
+        margin-top: 0;
+        padding: 4px 5px;
+        overflow-y: auto;
+        font-size: 8px;
+        line-height: 1.2;
+      }
+
+      .mobile-video-slot #stream {
+        display: block;
+        width: 100%;
+        height: 100%;
+        max-height: none;
+        object-fit: contain;
+      }
+
+      .mobile-video-slot #cameraOffMsg {
+        position: absolute;
+        top: 50%;
+        left: 50%;
+        display: none;
+        transform: translate(-50%, -50%);
+        font-size: 18px;
+      }
+
+      .log-clear-btn {
+        min-width: 30px !important;
+        width: 30px !important;
+        height: 16px !important;
+        padding: 0 3px !important;
+        right: 3px !important;
+        font-size: 7.5px !important;
+        line-height: 16px !important;
+      }
+    }
+
+</style>
+</head>
+
+<body>
+  <!-- =========================================================
+       左侧：摄像头视频流显示区
+       ========================================================= -->
+  <div class="left">
+    <img id="stream" src="http://192.168.4.1:81/stream" alt="Camera Stream" crossorigin="anonymous" />
+    <div id="cameraOffMsg">摄像头已关闭</div>
+  </div>
+
+  <!-- =========================================================
+       右侧：控制面板
+       ========================================================= -->
+  <div class="right">
+    <img src="/logo.png" alt="logo" class="top-image" />
+    <h2 class="panel-title">声吸附检测机器人控制系统</h2>
+
+    <!-- =====================================================
+         图像控制区
+         ===================================================== -->
+    <div class="section">
+      <div class="section-header image-section-header">
+        <button type="button" class="small-btn image-title-focus-btn image-title-focus-left focus-hidden" id="btnFocusOnce" onclick="cameraFocus('once')">单次对焦</button>
+        <h3>图像控制区</h3>
+        <button type="button" class="small-btn image-title-focus-btn image-title-focus-right focus-hidden" id="btnFocusAutoToggle" onclick="toggleAutoFocus()">自动对焦</button>
+      </div>
+
+      <div class="speed-voltage-row image-config-row">
+        <div class="speed-label">图像质量: <span id="qualityValue">--</span></div>
+        <div class="voltage-display">
+          分辨率:
+          <select id="resolutionSelect">
+            <option value="0">96x96</option>
+            <option value="1">QQVGA (160x120)</option>
+            <option value="2">QCIF (176x144)</option>
+            <option value="3">HQVGA (240x176)</option>
+            <option value="4">240x240</option>
+            <option value="5">QVGA (320x240)</option>
+            <option value="6">CIF (400x296)</option>
+            <option value="7">HVGA (480x320)</option>
+            <option value="8">VGA (640x480)</option>
+            <option value="9">SVGA (800x600)</option>
+            <option value="10">XGA (1024x768)</option>
+            <option value="11">HD (1280x720)</option>
+            <option value="12">SXGA (1280x1024)</option>
+            <option value="13">UXGA (1600x1200)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="slider-container">
+        <input type="range" min="0" max="63" id="qualitySlider" />
+      </div>
+
+      <div class="control-row small-buttons-row">
+        <button type="button" class="small-btn" id="btnCameraPower" onclick="toggleCameraPower()">开启</button>
+        <button type="button" class="small-btn" id="btnPause" onclick="toggleStream()">暂停</button>
+        <button type="button" class="small-btn" id="btnRotate" onclick="toggleRotate()">旋转</button>
+        <button type="button" class="small-btn" id="btnMirror" onclick="toggleMirror()">镜像</button>
+      </div>
+
+      <!-- 拍照与录像控制区：图像保存到 MicroSD -->
+      <div class="media-control-box">
+        <div class="media-control-header">
+          <div class="media-title-side media-title-left">
+            SD卡: <span id="sdStatusValue">--</span>
+          </div>
+          <div class="media-control-title">拍照与录像</div>
+          <div class="media-title-side media-title-right">
+            录像: <span id="videoStatusValue">--</span>
+          </div>
+        </div>
+
+        <div class="media-param-row">
+          <label>帧率: <input type="number" id="videoFpsInput" min="1" max="60" value="5" /></label>
+          <label>时长/s: <input type="number" id="videoSecondsInput" min="1" max="300" value="10" /></label>
+        </div>
+
+        <div class="media-btn-row">
+          <button type="button" class="small-btn" id="btnPhoto" onclick="takePhoto()">拍照</button>
+          <button type="button" class="small-btn" id="btnVideoToggle" onclick="toggleVideoRecording()">开始录像</button>
+          <button type="button" class="small-btn" id="btnPackageDownload" onclick="downloadMediaZip()">打包下载</button>
+
+          <details class="media-details media-details-inline">
+            <summary>文件列表</summary>
+            <div id="mediaFileList" class="media-file-list">
+              <div class="media-file-column" id="photoFileColumn">
+                <button type="button" class="media-clear-title" onclick="clearMediaDir('photos')">
+                  <span class="title-normal">照片</span>
+                  <span class="title-hover">清空照片</span>
+                </button>
+                <div class="media-file-empty">暂无照片</div>
+              </div>
+              <div class="media-file-column" id="videoFileColumn">
+                <button type="button" class="media-clear-title" onclick="clearMediaDir('videos')">
+                  <span class="title-normal">视频</span>
+                  <span class="title-hover">清空视频</span>
+                </button>
+                <div class="media-file-empty">暂无视频</div>
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+    </div>
+
+    <!-- =====================================================
+         机器人控制区
+         ===================================================== -->
+    <div class="section">
+      <div class="section-header robot-section-header">
+
+        <h3>机器人控制区</h3>
+        <div class="section-header-side section-header-right robot-title-side">
+          电量: <span id="batteryPercent">-- %</span>
+        </div>
+      </div>
+
+      <div class="dual-slider-row robot-slider-row">
+        <div class="slider-container dual-slider-item">
+          <label for="speedSlider">速度调节: <span id="speedDisplay">150</span></label>
+          <input type="range" min="0" max="255" id="speedSlider" value="150" />
+        </div>
+        <div class="slider-container dual-slider-item">
+          <label for="vibrationSlider">振动强度: <span id="vibrationValue">0</span></label>
+          <input type="range" min="-255" max="255" id="vibrationSlider" value="0" />
+        </div>
+      </div>
+
+      <div class="control-row">
+        <button type="button" class="small-btn" id="btn-w" onclick="send('11')">前进(W)</button>
+        <button type="button" class="small-btn" id="btn-s" onclick="send('22')">后退(S)</button>
+        <button type="button" class="small-btn" id="btn-j" onclick="send('13')">振动开(J)</button>
+        <button type="button" class="small-btn" id="btn-k" onclick="send('31')">振动关(K)</button>
+
+      </div>
+
+      <div class="control-row small-buttons-row">
+        <button type="button" class="small-btn" id="btn-a" onclick="send('12')">左转(A)</button>
+        <button type="button" class="small-btn" id="btn-d" onclick="send('21')">右转(D)</button>
+        <button type="button" class="small-btn" id="btn-o" onclick="send('00')">停止(O)</button>
+        <button type="button" class="small-btn" id="btn-p" onclick="send('33')">全停(P)</button>
+      </div>
+</div>
+
+    <!-- =====================================================
+         日志输出区：保持常显，便于实时观察运行状态
+         ===================================================== -->
+    <div class="section log-section">
+      <!-- 仅竖屏手机显示：视频位于日志区上方 -->
+      <div id="mobileVideoSlot" class="mobile-video-slot"></div>
+
+      <div class="section-header log-section-header">
+        <h3>日志输出区</h3>
+        <button type="button" class="small-btn log-clear-btn" onclick="clearLog()">清空</button>
+      </div>
+      <div id="log">正在加载日志...</div>
+    </div>
+  </div>
+
+  <script>
+    /* =========================================================
+       8. 全局状态与通用工具函数
+       ========================================================= */
+    let motorWS = null;
+    let wsConnected = false;
+
+    function initMotorWebSocket() {
+      try {
+        motorWS = new WebSocket("ws://" + location.hostname + ":83/");
+        motorWS.onopen = () => {
+          wsConnected = true;
+          log("电机WebSocket已连接");
+        };
+        motorWS.onmessage = (event) => {
+          // 后端实时日志推送，网页端过滤无意义系统日志
+          if (event.data) {
+            const msg = filterStartupLogs(event.data);
+
+            if (msg.trim() !== "") {
+              log(msg);
+            }
+          }
+        };
+        motorWS.onclose = () => {
+          wsConnected = false;
+          setTimeout(initMotorWebSocket, 2000);
+        };
+        motorWS.onerror = () => {
+          wsConnected = false;
+        };
+      } catch(e) {
+        wsConnected = false;
+      }
+    }
+
+    function sendMotorWS(cmd) {
+      if (motorWS && wsConnected) {
+        motorWS.send(cmd);
+        return true;
+      }
+      return false;
+    }
+
+    let currentDirection = ""; 
+    let vibrationActive = false;
+    let lastLogLength = 0;
+
+    const btnMap = {
+      w: "btn-w",
+      a: "btn-a",
+      s: "btn-s",
+      d: "btn-d",
+      o: "btn-o",
+      j: "btn-j",
+      k: "btn-k",
+      p: "btn-p",
+    };
+
+    const commands = {
+      w: "11",
+      a: "12",
+      s: "22",
+      d: "21",
+      o: "00",
+      j: "13",
+      k: "31",
+      p: "33",
+    };
+
+    function log(msg) {
+      const el = document.getElementById("log");
+      el.innerText += msg + "\n";
+      el.scrollTop = el.scrollHeight;
+    }
+
+    function clearLog() {
+      const el = document.getElementById("log");
+      el.innerText = "";
+      lastLogLength = 0;
+    }
+
+    function filterStartupLogs(text) {
+      const hidden = [
+        "[SERVO] PWM signal off",
+        "[PCA9685] I2C device found at 0x40",
+        "[PCA9685] PWM initialized",
+
+        "HTTP SERVER started",
+        "HTTP server started",
+
+        "[V14]SD/media",
+        "[v14] SD/media",
+        "SD/media task optimized",
+
+        "Camera server started",
+        "电机WebSocket已连接"
+      ];
+
+      return text
+        .split("\n")
+        .filter(line => !hidden.some(key => line.includes(key)))
+        .join("\n");
+    }
+
+    function refreshLogs() {
+      fetch("/logs")
+        .then(res => res.text())
+        .then(data => {
+          const el = document.getElementById("log");
+          el.innerText = filterStartupLogs(data);
+          el.scrollTop = el.scrollHeight;
+          lastLogLength = el.innerText.length;
+        })
+        .catch(e => log("日志读取失败: " + e));
+    }
+
+    /* =========================================================
+       9. 机器人移动、速度与振动控制
+       ========================================================= */
+    function send(cmd) {
+      if (cmd === "00" || cmd === "33") {
+        currentDirection = "";
+        vibrationActive = false;
+      } else if (cmd.startsWith("13")) {
+        vibrationActive = true;
+      } else if (cmd.startsWith("31")) {
+        vibrationActive = false;
+      } else if (cmd === "11" || cmd === "12" || cmd === "21" || cmd === "22") {
+        currentDirection = cmd;
+      }
+
+      if (!sendMotorWS(cmd)) {
+        fetch("/control?cmd=" + cmd)
+          .then(r => r.text())
+          .then(log)
+          .catch(e => log("ERR: " + e));
+      }
+    }
+
+    const speedSlider = document.getElementById("speedSlider");
+    let speedThrottle = null;
+
+    speedSlider.addEventListener("input", () => {
+      document.getElementById("speedDisplay").innerText = speedSlider.value;
+
+      if (speedThrottle) return;
+
+      speedThrottle = setTimeout(() => {
+        speedThrottle = null;
+        const val = speedSlider.value;
+
+        if (!sendMotorWS("S" + val)) {
+          fetch("/speed?value=" + val)
+            .catch(e => log("速度设置失败: " + e));
+        }
+
+        if (currentDirection !== "") {
+          sendMotorWS(currentDirection + val);
+        }
+      }, 200);
+    });
+
+    const vibrationSlider = document.getElementById("vibrationSlider");
+    const vibrationValue = document.getElementById("vibrationValue");
+    let vibrationThrottle = null;
+
+    vibrationSlider.addEventListener("input", () => {
+      vibrationValue.innerText = vibrationSlider.value;
+
+      if (vibrationThrottle) return;
+
+      vibrationThrottle = setTimeout(() => {
+        vibrationThrottle = null;
+        const val = parseInt(vibrationSlider.value, 10);
+
+        if (!sendMotorWS("V" + val)) {
+          fetch("/power?value=" + val)
+            .catch(e => log("振动强度设置失败: " + e));
+        }
+
+        if (vibrationActive) {
+          sendMotorWS("13" + val);
+        }
+      }, 200);
+    });
+/* =========================================================
+       11. 摄像头电源、视频流与图像配置
+       ========================================================= */
+    let isPaused = false;
+    let isRotated = false;
+    let isMirrored = false;
+    let cameraOn = true;
+    let cameraToggleLock = false;
+    let focusAutoActive = false;
+
+    function toggleStream() {
+      const stream = document.getElementById("stream");
+      const btn = document.getElementById("btnPause");
+
+      if (!isPaused) {
+        const canvas = document.createElement("canvas");
+        const width = stream.naturalWidth || 320;
+        const height = stream.naturalHeight || 240;
+
+        canvas.width = width;
+        canvas.height = height;
+
+        try {
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(stream, 0, 0, width, height);
+          stream.src = canvas.toDataURL("image/jpeg");
+          btn.innerText = "继续";
+          btn.classList.add("paused");
+        } catch (e) {
+          console.error("暂停失败，可能是跨域问题：", e);
+          alert("画面截图失败，请确保 HTML 中的 <img> 设置了 crossorigin 属性");
+        }
+      } else {
+        stream.src = "http://192.168.4.1:81/stream";
+        btn.innerText = "暂停";
+        btn.classList.remove("paused");
+      }
+
+      isPaused = !isPaused;
+    }
+
+
+    /* 手机浏览器下强制释放 MJPEG 长连接，避免摄像头开关后页面卡死 */
+    function stopCameraStreamConnection() {
+      const oldStream = document.getElementById("stream");
+      if (!oldStream || !oldStream.parentNode) return;
+
+      // 先移除 src，通知浏览器终止当前图片流请求
+      oldStream.removeAttribute("src");
+
+      // 再替换整个 img 节点，强制释放手机浏览器可能残留的 MJPEG TCP 连接
+      const newStream = document.createElement("img");
+      newStream.id = "stream";
+      newStream.alt = "Camera Stream";
+      newStream.crossOrigin = "anonymous";
+
+      oldStream.parentNode.replaceChild(newStream, oldStream);
+    }
+
+    function startCameraStreamConnection() {
+      const stream = document.getElementById("stream");
+      if (!stream) return;
+
+      // 时间戳避免手机浏览器复用上一次异常的 MJPEG 请求
+      stream.src = "http://192.168.4.1:81/stream?t=" + Date.now();
+    }
+
+    function waitForCameraStarted(timeoutMs = 20000) {
+      const start = Date.now();
+
+      function poll() {
+        fetch("/camera/status?ts=" + Date.now(), { cache: "no-store" })
+          .then(r => r.text())
+          .then(state => {
+            state = state.trim().toLowerCase();
+
+            if (state === "on") {
+              cameraOn = true;
+
+              const btn = document.getElementById("btnCameraPower");
+              btn.disabled = false;
+              btn.innerText = "关闭";
+              btn.classList.remove("paused");
+
+              const cameraMsg = document.getElementById("cameraOffMsg");
+              if (cameraMsg) cameraMsg.style.display = "none";
+
+              startCameraStreamConnection();
+
+              if (typeof updatePortraitMobileVideoLayout === "function") {
+                updatePortraitMobileVideoLayout();
+              }
+
+              updateFocusStatus();
+              cameraToggleLock = false;
+              log("摄像头已开启");
+              return;
+            }
+
+            if (state === "starting" && Date.now() - start < timeoutMs) {
+              setTimeout(poll, 300);
+              return;
+            }
+
+            throw new Error("摄像头启动超时或初始化失败");
+          })
+          .catch(err => {
+            if (Date.now() - start < timeoutMs) {
+              setTimeout(poll, 500);
+              return;
+            }
+
+            const btn = document.getElementById("btnCameraPower");
+            btn.disabled = false;
+            btn.innerText = "开启";
+            cameraOn = false;
+            cameraToggleLock = false;
+
+            log("摄像头开启失败：" + err.message);
+            alert("摄像头控制失败，请检查连接");
+          });
+      }
+
+      poll();
+    }
+
+    function toggleCameraPower() {
+      if (cameraToggleLock) return;
+      cameraToggleLock = true;
+
+      const newState = cameraOn ? "off" : "on";
+      const btn = document.getElementById("btnCameraPower");
+
+      if (newState === "off") {
+        stopCameraStreamConnection();
+      } else {
+        btn.innerText = "启动中...";
+        btn.disabled = true;
+      }
+
+      fetch("/camera/power?state=" + newState + "&ts=" + Date.now(), {
+        cache: "no-store"
+      })
+        .then(async r => {
+          const text = (await r.text()).trim().toLowerCase();
+
+          if (newState === "on" && (r.status === 202 || text === "starting")) {
+            // 后端已经把初始化交给 FreeRTOS 任务，此 HTTP 请求立即结束。
+            // 机器人控制按钮此时仍可正常使用。
+            waitForCameraStarted();
+            return;
+          }
+
+          if (!r.ok) {
+            throw new Error(text || ("HTTP " + r.status));
+          }
+
+          if (newState === "off") {
+            cameraOn = false;
+
+            btn.disabled = false;
+            btn.innerText = "开启";
+            btn.classList.add("paused");
+
+            const cameraMsg = document.getElementById("cameraOffMsg");
+            if (cameraMsg) cameraMsg.style.display = "block";
+
+            updateFocusUi({ camera_on: false });
+            cameraToggleLock = false;
+            log("摄像头已关闭");
+            return;
+          }
+
+          // 已经处于开启状态时，后端可能直接返回 on。
+          cameraOn = true;
+          btn.disabled = false;
+          btn.innerText = "关闭";
+          btn.classList.remove("paused");
+
+          startCameraStreamConnection();
+
+          if (typeof updatePortraitMobileVideoLayout === "function") {
+            updatePortraitMobileVideoLayout();
+          }
+
+          cameraToggleLock = false;
+        })
+        .catch(err => {
+          btn.disabled = false;
+          btn.innerText = cameraOn ? "关闭" : "开启";
+          cameraToggleLock = false;
+
+          log("摄像头控制失败：" + err.message);
+
+          // 关闭失败时恢复当前流连接。
+          if (newState === "off" && cameraOn) {
+            setTimeout(() => {
+              startCameraStreamConnection();
+              if (typeof updatePortraitMobileVideoLayout === "function") {
+                updatePortraitMobileVideoLayout();
+              }
+            }, 300);
+          } else if (newState === "on") {
+            alert("摄像头控制失败，请检查连接");
+          }
+        });
+    }
+
+    function toggleRotate() {
+      isRotated = !isRotated;
+
+      fetch("/camera/config?rotate=" + (isRotated ? 1 : 0))
+        .then(() => {
+          const btn = document.getElementById("btnRotate");
+          btn.innerText = isRotated ? "已旋转" : "旋转";
+          btn.classList.toggle("toggled", isRotated);
+        });
+    }
+
+    function toggleMirror() {
+      isMirrored = !isMirrored;
+
+      fetch("/camera/config?mirror=" + (isMirrored ? 1 : 0))
+        .then(() => {
+          const btn = document.getElementById("btnMirror");
+          btn.innerText = isMirrored ? "已镜像" : "镜像";
+          btn.classList.toggle("toggled", isMirrored);
+        });
+    }
+
+    function setFocusControlsVisible(visible) {
+      ["btnFocusOnce", "btnFocusAutoToggle"].forEach(id => {
+        const btn = document.getElementById(id);
+        if (btn) btn.classList.toggle("focus-hidden", !visible);
+      });
+    }
+
+    function setFocusControlsEnabled(enabled) {
+      ["btnFocusOnce", "btnFocusAutoToggle"].forEach(id => {
+        const btn = document.getElementById(id);
+        if (btn) btn.disabled = !enabled;
+      });
+    }
+
+    function setFocusAutoButtonState(active) {
+      focusAutoActive = active;
+
+      const btn = document.getElementById("btnFocusAutoToggle");
+      if (!btn) return;
+
+      btn.innerText = active ? "锁定对焦" : "自动对焦";
+      btn.classList.toggle("toggled", active);
+    }
+
+    function updateFocusUi(data) {
+      const isOv5640AfReady = !!(
+        data &&
+        data.camera_on === true &&
+        data.library === true &&
+        data.ready === true
+      );
+
+      setFocusControlsVisible(isOv5640AfReady);
+      setFocusControlsEnabled(isOv5640AfReady);
+
+      if (!isOv5640AfReady) {
+        setFocusAutoButtonState(false);
+      }
+    }
+
+    function cameraFocus(cmd, silent = false) {
+      fetch("/camera/focus?cmd=" + encodeURIComponent(cmd))
+        .then(res => parseJsonOrText(res).then(data => ({ ok: res.ok, data })))
+        .then(({ ok, data }) => {
+          updateFocusUi(data);
+
+          if (cmd === "once" || cmd === "single" || cmd === "stop" || cmd === "lock" || cmd === "init") {
+            setFocusAutoButtonState(false);
+          }
+
+          if (!silent) {
+            const status = typeof data === "object" ? (data.message || data.status || "") : String(data);
+            log("对焦控制: " + status);
+          }
+
+          if (!ok && !silent) {
+            log("提示：OV5640 自动对焦需要安装 ESP32_OV5640_AF 库，并确认当前连接的是 OV5640。");
+          }
+        })
+        .catch(e => {
+          setFocusControlsVisible(false);
+          setFocusControlsEnabled(false);
+          setFocusAutoButtonState(false);
+          if (!silent) log("对焦状态读取失败: " + e.message);
+        });
+    }
+
+    function toggleAutoFocus() {
+      const cmd = focusAutoActive ? "stop" : "auto";
+
+      fetch("/camera/focus?cmd=" + encodeURIComponent(cmd))
+        .then(res => parseJsonOrText(res).then(data => ({ ok: res.ok, data })))
+        .then(({ ok, data }) => {
+          updateFocusUi(data);
+
+          if (!ok) {
+            throw new Error(typeof data === "string" ? data : (data.message || "FOCUS_TOGGLE_FAILED"));
+          }
+
+          if (cmd === "auto") {
+            setFocusAutoButtonState(true);
+            log("自动对焦已开启");
+          } else {
+            setFocusAutoButtonState(false);
+            log("焦点已锁定");
+          }
+        })
+        .catch(e => {
+          log("自动对焦切换失败: " + e.message);
+        });
+    }
+
+    function updateFocusStatus() {
+      cameraFocus("status", true);
+    }
+
+    const qualitySlider = document.getElementById("qualitySlider");
+    const qualityValue = document.getElementById("qualityValue");
+    qualitySlider.addEventListener("input", () => {
+      const q = qualitySlider.value;
+      qualityValue.innerText = q;
+
+      fetch("/camera/config?quality=" + q)
+        .then(refreshLogs)
+        .catch(e => log("画质设置失败: " + e));
+    });
+
+    const resolutionSelect = document.getElementById("resolutionSelect");
+    resolutionSelect.addEventListener("change", () => {
+      const val = resolutionSelect.value;
+
+      fetch("/camera/config?framesize=" + val)
+        .then(refreshLogs)
+        .catch(e => log("分辨率设置失败: " + e));
+    });
+
+    /* =========================================================
+       12. 拍照、录像与 SD 卡状态
+       ========================================================= */
+    const sdStatusValue = document.getElementById("sdStatusValue");
+    const videoStatusValue = document.getElementById("videoStatusValue");
+    const videoFpsInput = document.getElementById("videoFpsInput");
+    const videoSecondsInput = document.getElementById("videoSecondsInput");
+    const btnVideoToggle = document.getElementById("btnVideoToggle");
+
+    let videoStatusTimer = null;
+    let sdStatusOfflineLogged = false;
+    let videoRecordingUi = false;
+    let photoStatusTimer = null;
+
+    function setVideoToggleState(recording) {
+      videoRecordingUi = recording;
+
+      if (!btnVideoToggle) return;
+
+      btnVideoToggle.innerText = recording ? "停止录像" : "开始录像";
+      btnVideoToggle.classList.toggle("active", recording);
+      btnVideoToggle.classList.toggle("paused", recording);
+    }
+
+    function toggleVideoRecording() {
+      const statusText = videoStatusValue.innerText || "";
+      const recording = videoRecordingUi || statusText.includes("录制中");
+
+      if (recording) {
+        stopVideo();
+      } else {
+        startVideo();
+      }
+    }
+
+    function formatBytes(bytes) {
+      if (!Number.isFinite(bytes)) return "--";
+      if (bytes < 1024) return bytes + " B";
+      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+      return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+    }
+
+    function parseJsonOrText(response) {
+      return response.text().then(text => {
+        try {
+          return JSON.parse(text);
+        } catch (_) {
+          return text;
+        }
+      });
+    }
+
+    function initVideoConfig() {
+      fetch("/video/config")
+        .then(res => parseJsonOrText(res).then(data => ({ ok: res.ok, data })))
+        .then(({ ok, data }) => {
+          if (!ok || typeof data !== "object") return;
+
+          if (data.fps !== undefined) {
+            videoFpsInput.value = data.fps;
+          }
+
+          if (data.seconds !== undefined) {
+            videoSecondsInput.value = data.seconds;
+          }
+        })
+        .catch(e => log("录像参数读取失败: " + e.message));
+    }
+
+    function saveVideoConfig(silent = true) {
+      const fps = Math.max(1, Math.min(60, parseInt(videoFpsInput.value || "5", 10)));
+      const seconds = Math.max(1, Math.min(300, parseInt(videoSecondsInput.value || "10", 10)));
+
+      videoFpsInput.value = fps;
+      videoSecondsInput.value = seconds;
+
+      fetch("/video/config?fps=" + fps + "&seconds=" + seconds)
+        .then(res => parseJsonOrText(res).then(data => ({ ok: res.ok, data })))
+        .then(({ ok }) => {
+          if (!ok) throw new Error("VIDEO_CONFIG_SAVE_FAILED");
+          if (!silent) log("录像参数已保存: " + fps + " fps, " + seconds + " s");
+        })
+        .catch(e => {
+          if (!silent) log("录像参数保存失败: " + e.message);
+        });
+    }
+
+    videoFpsInput.addEventListener("change", () => {
+      saveVideoConfig(true);
+    });
+
+    videoSecondsInput.addEventListener("change", () => {
+      saveVideoConfig(true);
+    });
+
+    function updateSDStatus() {
+      fetch("/sd/status")
+        .then(res => parseJsonOrText(res).then(data => ({ ok: res.ok, data })))
+        .then(({ ok, data }) => {
+          if (!ok) throw new Error(typeof data === "string" ? data : "SD_STATUS_FAILED");
+
+          sdStatusOfflineLogged = false;
+
+          if (typeof data === "object" && data.ready !== undefined) {
+            if (data.ready) {
+              const used = data.used_mb !== undefined ? Number(data.used_mb) : NaN;
+              const total = data.total_mb !== undefined ? Number(data.total_mb) : NaN;
+
+              if (Number.isFinite(used) && Number.isFinite(total)) {
+                sdStatusValue.innerText = Math.round(used) + "MB/" + Math.round(total) + "MB";
+              } else {
+                sdStatusValue.innerText = "就绪";
+              }
+            } else {
+              sdStatusValue.innerText = "未就绪";
+            }
+          } else {
+            const text = String(data || "");
+            sdStatusValue.innerText = text.includes("READY") || text.includes("ready") ? "就绪" : "异常";
+          }
+        })
+        .catch(() => {
+          sdStatusValue.innerText = "未连接";
+
+          if (!sdStatusOfflineLogged) {
+            log("SD卡状态读取失败，可能未插卡或后端接口未启用");
+            sdStatusOfflineLogged = true;
+          }
+        });
+    }
+
+    function takePhoto() {
+      if (!cameraOn) {
+        log("拍照失败：摄像头未开启");
+        return;
+      }
+
+      fetch("/photo")
+        .then(res => parseJsonOrText(res).then(data => ({ ok: res.ok, data })))
+        .then(({ ok, data }) => {
+          if (!ok) throw new Error(typeof data === "string" ? data : "PHOTO_FAILED");
+
+          // v23.2 后端采用异步拍照，HTTP仅表示任务提交成功
+          if (typeof data === "object" && data.status === "capturing") {
+            log("正在拍照...");
+            startPhotoStatusPolling();
+          } else if (typeof data === "object" && data.ok) {
+            log("拍照完成: " + data.path + "，大小 " + formatBytes(Number(data.size)));
+            updateSDStatus();
+            listPhotos(false);
+          } else {
+            log("拍照响应: " + String(data));
+          }
+        })
+        .catch(e => {
+          log("拍照失败: " + e.message);
+          updateSDStatus();
+        });
+    }
+
+    function startPhotoStatusPolling() {
+      if (photoStatusTimer) return;
+
+      photoStatusTimer = setInterval(() => {
+        fetch("/photo/status")
+          .then(res => parseJsonOrText(res).then(data => ({ ok: res.ok, data })))
+          .then(({ ok, data }) => {
+            if (!ok || typeof data !== "object") return;
+
+            if (data.done && data.path && Number(data.size) > 0) {
+              log("拍照完成: " + data.path +
+                  "，大小 " + formatBytes(Number(data.size)));
+
+              updateSDStatus();
+              listPhotos(false);
+
+              clearInterval(photoStatusTimer);
+              photoStatusTimer = null;
+            }
+          })
+          .catch(() => {});
+      }, 500);
+    }
+
+    function startVideo() {
+      if (!cameraOn) {
+        log("录像失败：摄像头未开启");
+        return;
+      }
+
+      const fps = Math.max(1, Math.min(60, parseInt(videoFpsInput.value || "10", 10)));
+      const seconds = Math.max(1, Math.min(300, parseInt(videoSecondsInput.value || "10", 10)));
+
+      videoFpsInput.value = fps;
+      videoSecondsInput.value = seconds;
+
+      fetch("/video/start?fps=" + fps + "&seconds=" + seconds)
+        .then(res => parseJsonOrText(res).then(data => ({ ok: res.ok, data })))
+        .then(({ ok, data }) => {
+          if (!ok) throw new Error(typeof data === "string" ? data : "VIDEO_START_FAILED");
+
+          videoStatusValue.innerText = "录制中 0.0fps";
+          setVideoToggleState(true);
+
+          if (typeof data === "object" && data.ok) {
+            log("开始录像: " + (data.file || "pending") +
+                "，" + (data.fps !== undefined ? data.fps : fps) +
+                " fps，" + (data.seconds !== undefined ? data.seconds : seconds) + " s");
+          } else {
+            log("开始录像: " + String(data));
+          }
+
+          startVideoStatusPolling();
+        })
+        .catch(e => {
+          setVideoToggleState(false);
+          log("开始录像失败: " + e.message);
+        });
+    }
+
+    function stopVideo() {
+      fetch("/video/stop")
+        .then(res => parseJsonOrText(res).then(data => ({ ok: res.ok, data })))
+        .then(({ ok, data }) => {
+          if (!ok) throw new Error(typeof data === "string" ? data : "VIDEO_STOP_FAILED");
+
+          setVideoToggleState(false);
+          videoStatusValue.innerText = "已停止";
+
+          if (typeof data === "object" && data.ok) {
+            log("停止录像: " + data.file +
+                "，帧数 " + data.frames +
+                "，实际帧率 " + Number(data.actual_fps || 0).toFixed(2) + " fps" +
+                "，时长 " + Number((data.elapsed_ms || 0) / 1000).toFixed(1) + " s" +
+                "，大小 " + formatBytes(Number(data.bytes)));
+          } else {
+            log("停止录像: " + String(data));
+          }
+
+          stopVideoStatusPolling();
+          updateSDStatus();
+          listVideos(false);
+        })
+        .catch(e => log("停止录像失败: " + e.message));
+    }
+
+    function updateVideoStatus() {
+      fetch("/video/status")
+        .then(res => parseJsonOrText(res).then(data => ({ ok: res.ok, data })))
+        .then(({ ok, data }) => {
+          if (!ok) throw new Error(typeof data === "string" ? data : "VIDEO_STATUS_FAILED");
+
+          if (typeof data === "object") {
+            if (data.recording) {
+              const fpsText = Number(data.actual_fps || 0).toFixed(1);
+              videoStatusValue.innerText = "录制中 " + fpsText + "fps";
+              setVideoToggleState(true);
+            } else {
+              videoStatusValue.innerText = "未录像";
+              setVideoToggleState(false);
+              stopVideoStatusPolling();
+
+              if (data.stop_event) {
+                const reasonText = data.stop_reason === "duration reached"
+                  ? "达到设定时长"
+                  : data.stop_reason;
+
+                log("录像自动停止: " + reasonText +
+                    "，文件 " + data.last_file +
+                    "，帧数 " + data.last_frames +
+                    "，实际帧率 " + Number(data.last_actual_fps || 0).toFixed(2) + " fps" +
+                    "，时长 " + Number((data.last_elapsed_ms || 0) / 1000).toFixed(1) + " s" +
+                    "，大小 " + formatBytes(Number(data.last_bytes)));
+
+                updateSDStatus();
+                listVideos(false);
+              }
+            }
+          } else {
+            const text = String(data);
+            videoStatusValue.innerText = text;
+          }
+        })
+        .catch(() => {
+          videoStatusValue.innerText = "--";
+        });
+    }
+
+    function startVideoStatusPolling() {
+      if (videoStatusTimer) return;
+      videoStatusTimer = setInterval(updateVideoStatus, 1000);
+    }
+
+    function stopVideoStatusPolling() {
+      if (!videoStatusTimer) return;
+      clearInterval(videoStatusTimer);
+      videoStatusTimer = null;
+    }
+
+    function escapeHtml(text) {
+      return String(text)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#039;");
+    }
+
+    function parseFileList(text, baseDir) {
+      if (!text || text.trim() === "" || text.includes("EMPTY")) {
+        return [];
+      }
+
+      if (text.includes("ERROR") || text.includes("FAILED")) {
+        return [];
+      }
+
+      return text
+        .split("\n")
+        .map(line => line.trim())
+        .filter(line => line !== "")
+        .map(line => {
+          let path = line.split(/\s+/)[0];
+          if (!path) return "";
+          if (!path.startsWith("/")) path = baseDir + "/" + path;
+          return path;
+        })
+        .filter(path => path !== "");
+    }
+
+    function mediaColumnHeader(title, target) {
+      const normalTitle = escapeHtml(title);
+      const hoverTitle = target === "photos" ? "清空照片" : "清空视频";
+
+      return `
+        <button type="button" class="media-clear-title" onclick="clearMediaDir('${target}')">
+          <span class="title-normal">${normalTitle}</span>
+          <span class="title-hover">${hoverTitle}</span>
+        </button>
+      `;
+    }
+
+    function renderMediaColumn(columnId, title, files, icon) {
+      const column = document.getElementById(columnId);
+      if (!column) return;
+
+      const target = columnId === "photoFileColumn" ? "photos" : "videos";
+      let html = mediaColumnHeader(title, target);
+
+      if (!files.length) {
+        html += `<div class="media-file-empty">暂无${escapeHtml(title)}</div>`;
+        column.innerHTML = html;
+        return;
+      }
+
+      files.forEach(path => {
+        const name = path.split("/").pop();
+        const url = "/sd/file?path=" + encodeURIComponent(path);
+        const safeName = escapeHtml(name);
+
+        if (path.endsWith(".jpg") || path.endsWith(".jpeg")) {
+          html += `<a href="${url}" target="_blank" rel="noopener">📷 查看 ${safeName}</a>`;
+        } else if (path.endsWith(".mjpeg") || path.endsWith(".avi")) {
+          html += `<a href="${url}" download="${safeName}">🎬 下载 ${safeName}</a>`;
+        } else {
+          html += `<a href="${url}" download="${safeName}">${icon} 下载 ${safeName}</a>`;
+        }
+      });
+
+      column.innerHTML = html;
+    }
+
+    function listPhotos(showLog = false) {
+      fetch("/sd/list?dir=/photos")
+        .then(res => res.text())
+        .then(text => {
+          const files = parseFileList(text, "/photos");
+          renderMediaColumn("photoFileColumn", "照片", files, "📷");
+          if (showLog) log(files.length ? "照片列表已更新" : "照片列表为空");
+        })
+        .catch(e => {
+          renderMediaColumn("photoFileColumn", "照片", [], "📷");
+          if (showLog) log("读取照片列表失败: " + e);
+        });
+    }
+
+    function listVideos(showLog = false) {
+      fetch("/sd/list?dir=/videos")
+        .then(res => res.text())
+        .then(text => {
+          const files = parseFileList(text, "/videos");
+          renderMediaColumn("videoFileColumn", "视频", files, "🎬");
+          if (showLog) log(files.length ? "视频列表已更新" : "视频列表为空");
+        })
+        .catch(e => {
+          renderMediaColumn("videoFileColumn", "视频", [], "🎬");
+          if (showLog) log("读取视频列表失败: " + e);
+        });
+    }
+
+    function updateMediaFileLists() {
+      listPhotos(false);
+      listVideos(false);
+    }
+
+    function downloadMediaZip() {
+      const btn = document.getElementById("btnPackageDownload");
+      if (btn) btn.disabled = true;
+
+      try {
+        if (videoStatusValue.innerText.includes("录制中")) {
+          log("请先停止录像，再打包下载");
+          return;
+        }
+
+        log("开始生成并下载媒体压缩包...");
+
+        const a = document.createElement("a");
+        a.href = "/sd/export";
+        a.download = "media.zip";
+        a.style.display = "none";
+
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+      } catch (e) {
+        log("打包下载失败: " + e.message);
+      } finally {
+        setTimeout(() => {
+          if (btn) btn.disabled = false;
+        }, 1500);
+      }
+    }
+
+    function clearMediaDir(target) {
+      const isPhoto = target === "photos";
+      const label = isPhoto ? "照片" : "视频";
+
+      const confirmed = confirm("确认清空所有" + label + "文件吗？该操作不可恢复。");
+      if (!confirmed) return;
+
+      fetch("/sd/clear?target=" + target, { method: "POST" })
+        .then(res => parseJsonOrText(res).then(data => ({ ok: res.ok, data })))
+        .then(({ ok, data }) => {
+          if (!ok) {
+            throw new Error(typeof data === "string" ? data : "SD_CLEAR_FAILED");
+          }
+
+          if (typeof data === "object" && data.ok) {
+            log("已清空" + label + "，删除文件数: " + data.deleted);
+          } else {
+            log("已清空" + label + ": " + String(data));
+          }
+
+          updateSDStatus();
+          updateMediaFileLists();
+        })
+        .catch(e => log("清空" + label + "失败: " + e.message));
+    }
+   
+    function bindMediaDetailsAutoClose() {
+      const details = document.querySelector(".media-details-inline");
+      if (!details) return;
+
+      document.addEventListener("click", e => {
+        if (!details.open) return;
+
+        // 点击文件列表内部时不关闭
+        if (details.contains(e.target)) return;
+
+        details.open = false;
+      });
+
+      document.addEventListener("keydown", e => {
+        if (e.key === "Escape" && details.open) {
+          details.open = false;
+        }
+      });
+    }
+
+    /* =========================================================
+       13. 状态轮询与页面初始化
+       ========================================================= */
+
+    function setBatteryLevelClass(percent) {
+      const el = document.getElementById("batteryPercent");
+      if (!el) return;
+
+      el.classList.remove("battery-high", "battery-mid", "battery-low");
+
+      if (!Number.isFinite(percent)) return;
+
+      if (percent < 20) {
+        el.classList.add("battery-low");
+      } else if (percent <= 50) {
+        el.classList.add("battery-mid");
+      } else {
+        el.classList.add("battery-high");
+      }
+    }
+
+    function updateBatteryStatus() {
+      fetch("/voltage")
+        .then(r => r.text())
+        .then(text => {
+          const parts = text.match(/([\d.]+)V:?(\d+)?/);
+
+          if (parts) {
+            const voltageEl = document.getElementById("voltage");
+            if (voltageEl) {
+              voltageEl.innerText = parts[1] + " V";
+            }
+
+            if (parts[2]) {
+              const percent = parseInt(parts[2], 10);
+              document.getElementById("batteryPercent").innerText = percent + " %";
+              setBatteryLevelClass(percent);
+            } else {
+              document.getElementById("batteryPercent").innerText = "-- %";
+              setBatteryLevelClass(NaN);
+            }
+          }
+        })
+        .catch(() => {
+          const voltageEl = document.getElementById("voltage");
+          if (voltageEl) {
+            voltageEl.innerText = "-- V";
+          }
+          document.getElementById("batteryPercent").innerText = "-- %";
+          setBatteryLevelClass(NaN);
+        });
+    }
+
+    function initCameraConfig() {
+      fetch("/camera/config")
+        .then(res => res.json())
+        .then(cfg => {
+          isRotated = !!cfg.rotate;
+          isMirrored = !!cfg.mirror;
+
+          qualitySlider.value = cfg.quality || 10;
+          qualityValue.innerText = cfg.quality || 10;
+          resolutionSelect.value = cfg.framesize || 8;
+
+          const btnRotate = document.getElementById("btnRotate");
+          btnRotate.innerText = isRotated ? "已旋转" : "旋转";
+          btnRotate.classList.remove("active");
+          btnRotate.classList.toggle("toggled", isRotated);
+
+          const btnMirror = document.getElementById("btnMirror");
+          btnMirror.innerText = isMirrored ? "已镜像" : "镜像";
+          btnMirror.classList.remove("active");
+          btnMirror.classList.toggle("toggled", isMirrored);
+        })
+        .catch(e => log("摄像头配置读取失败: " + e));
+    }
+
+    function initMotorState() {
+      fetch("/speed")
+        .then(res => res.text())
+        .then(val => {
+          const speed = parseInt(val, 10);
+
+          if (!isNaN(speed)) {
+            speedSlider.value = speed;
+            document.getElementById("speedDisplay").innerText = speed;
+          }
+        });
+
+      fetch("/power")
+        .then(res => res.text())
+        .then(val => {
+          const power = parseInt(val, 10);
+
+          if (!isNaN(power)) {
+            vibrationSlider.value = power;
+            vibrationValue.innerText = power;
+          }
+        });
+    }
+
+    function initCameraPowerState() {
+      fetch("/camera/status")
+        .then(res => res.text())
+        .then(state => {
+          const cameraState = state.trim().toLowerCase();
+          cameraOn = (cameraState === "on");
+
+          const btn = document.getElementById("btnCameraPower");
+
+          if (cameraState === "starting") {
+            btn.innerText = "启动中...";
+            btn.disabled = true;
+            cameraToggleLock = true;
+            waitForCameraStarted();
+          } else {
+            btn.disabled = false;
+            btn.innerText = cameraOn ? "关闭" : "开启";
+            btn.classList.toggle("paused", !cameraOn);
+          }
+
+          document.getElementById("cameraOffMsg").style.display = cameraOn ? "none" : "block";
+
+          if (cameraOn) {
+            updateFocusStatus();
+          } else {
+            updateFocusUi({ camera_on: false });
+          }
+        })
+        .catch(() => log("无法获取摄像头状态"));
+    }
+
+    function initKeyboardControl() {
+      document.addEventListener("keydown", e => {
+        if (e.code === "Space") {
+          const tag = e.target && e.target.tagName
+            ? e.target.tagName.toLowerCase()
+            : "";
+
+          // 在输入框、下拉框中按空格时，不触发拍照。
+          if (tag === "input" || tag === "select" || tag === "textarea") {
+            return;
+          }
+
+          e.preventDefault();
+
+          // 防止长按空格连续拍很多张。
+          if (e.repeat) return;
+
+          const btn = document.getElementById("btnPhoto");
+          if (btn) btn.classList.add("active");
+
+          takePhoto();
+          return;
+        }
+
+        const key = e.key.toLowerCase();
+        if (commands[key]) {
+          const btn = document.getElementById(btnMap[key]);
+          if (btn) btn.classList.add("active");
+          send(commands[key]);
+        }
+      });
+
+      document.addEventListener("keyup", e => {
+        if (e.code === "Space") {
+          const btn = document.getElementById("btnPhoto");
+          if (btn) btn.classList.remove("active");
+          return;
+        }
+
+        const key = e.key.toLowerCase();
+        if (btnMap[key]) {
+          const btn = document.getElementById(btnMap[key]);
+          if (btn) btn.classList.remove("active");
+        }
+      });
+
+    }
+
+
+    function updatePortraitMobileVideoLayout() {
+      const isPortraitPhone = window.matchMedia(
+        "(max-width: 600px) and (orientation: portrait)"
+      ).matches;
+
+      const left = document.querySelector(".left");
+      const slot = document.getElementById("mobileVideoSlot");
+      const stream = document.getElementById("stream");
+      const cameraMsg = document.getElementById("cameraOffMsg");
+
+      if (!left || !slot || !stream || !cameraMsg) return;
+
+      if (isPortraitPhone) {
+        if (stream.parentElement !== slot) {
+          slot.appendChild(stream);
+          slot.appendChild(cameraMsg);
+        }
+      } else {
+        if (stream.parentElement !== left) {
+          left.appendChild(stream);
+          left.appendChild(cameraMsg);
+        }
+      }
+    }
+
+    window.onload = () => {
+      updatePortraitMobileVideoLayout();
+      refreshLogs();
+      initCameraConfig();
+      initMotorState();
+      initCameraPowerState();
+
+      updateBatteryStatus();
+      updateSDStatus();
+      updateFocusStatus();
+      initVideoConfig();
+      updateVideoStatus();
+      updateMediaFileLists();
+
+      initMotorWebSocket();
+      initKeyboardControl();
+      bindMediaDetailsAutoClose();
+
+      setInterval(updateBatteryStatus, 5000);
+      setInterval(updateSDStatus, 5000);
+      setInterval(updateFocusStatus, 3000);
+      setInterval(updateMediaFileLists, 10000);
+    };
+  
+
+    window.addEventListener("resize", updatePortraitMobileVideoLayout);
+    window.addEventListener("orientationchange", () => {
+      setTimeout(updatePortraitMobileVideoLayout, 100);
+    });
+
+</script>
+</body>
+</html>
+
+<style>
+/* 日志清空按钮最终覆盖 */
+.log-clear-btn{
+  position:absolute!important;
+  top:50%!important;
+  right:8px!important;
+  transform:translateY(-50%)!important;
+  min-width:36px!important;
+  height:22px!important;
+  padding:0 5px!important;
+  margin:0!important;
+  font-size:10px!important;
+  line-height:22px!important;
+  display:flex!important;
+  align-items:center!important;
+  justify-content:center!important;
+}
+
+/* 日志区域自适应 */
+.right{
+  height:100vh;
+  overflow:hidden;
+}
+
+.log-section{
+  flex:1 1 auto;
+  min-height:80px;
+  display:flex;
+  flex-direction:column;
+  overflow:hidden;
+}
+
+#log{
+  flex:1;
+  min-height:0;
+  overflow-y:auto;
+}
+</style>

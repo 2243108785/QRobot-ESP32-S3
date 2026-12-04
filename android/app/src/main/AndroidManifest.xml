@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!-- Android 11+：允许本 APP 查询/调用已经安装的 mpv-android -->
+    <queries>
+        <package android:name="is.xyz.mpv" />
+    </queries>
+
+    <application
+        android:name=".QRobotApp"
+        android:allowBackup="true"
+        android:icon="@drawable/ic_robot"
+        android:label="QRobot G20"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.QRobotG20"
+        android:usesCleartextTraffic="true">
+
+        <!-- 将 APP 缓存中的 AVI 以 content:// URI 安全共享给 VLC -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:screenOrientation="landscape">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- 遥控器映射设置页：ADB 也可以直接打开调试
+             adb shell am start -n com.qrobot.g20/.RemoteMapActivity -->
+        <activity
+            android:name=".RemoteMapActivity"
+            android:exported="true"
+            android:label="输入诊断"
+            android:screenOrientation="landscape" />
+
+    </application>
+
+</manifest>

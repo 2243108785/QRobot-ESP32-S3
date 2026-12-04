@@ -1,0 +1,3359 @@
+#include <Arduino.h>
+#include <BLEDevice.h>
+#include <BLEUtils.h>
+#include <BLEServer.h>
+#include <Preferences.h>
+#include <WebServer.h>
+#include <WebSocketsServer.h>
+#include <WiFi.h>
+#include <SPIFFS.h>
+#include <SPI.h>
+#include <SD.h>
+#include "driver/i2s.h"
+#include <vector>
+#include "esp_camera.h"
+#include "esp_timer.h"
+#include "esp_http_server.h"
+
+// 录像调试开关：1开启逐帧日志，0关闭（推荐最终版本）
+#define VIDEO_DEBUG 0
+
+// OV5640 自动对焦库：按 Seeed Wiki 安装 ESP32_OV5640_AF 后会自动启用。
+// 若库未安装，程序仍可编译运行，但网页端会提示“对焦库未安装”。
+#if defined(__has_include)
+
+  #if __has_include("ESP32_OV5640_AF.h")
+    #include "ESP32_OV5640_AF.h"
+    #define HAS_OV5640_AF_LIB 1
+  #else
+    #define HAS_OV5640_AF_LIB 0
+  #endif
+
+#else
+
+  #define HAS_OV5640_AF_LIB 0
+
+#endif
+
+// ====================== 对象初始化 =========================
+Preferences preferences;             // 用于保存设置（断电记忆）
+WebServer server(80);
+
+// WebSocket实时控制通道，避免HTTP请求等待影响机器人控制
+WebSocketsServer webSocket = WebSocketsServer(83);
+
+// 文件下载独立服务器，避免ZIP/AVI下载阻塞机器人控制WebServer
+WebServer downloadServer(82);                // 启动 HTTP 服务器，端口 80
+BLECharacteristic* pCharacteristic; // BLE 特征指针
+httpd_handle_t stream_httpd = NULL; // HTTP 视频流服务器句柄
+
+// 视频流连接控制：摄像头关闭时先让 MJPEG handler 主动退出，
+// 避免手机浏览器仍占用 /stream 导致 httpd_stop() 阻塞整个 WebServer。
+volatile bool streamStopRequested = false;
+volatile int activeStreamClients = 0;
+volatile int activeStreamSockfd = -1;
+
+String logBuffer;                    // 日志缓冲区
+String earlyLog;                     // setup 阶段的早期日志缓存
+bool earlyLogFlushed = false;        // 标记早期日志是否已合并
+bool cameraOn = false;               // 全局变量保存摄像头状态
+// 用户摄像头意图：默认上电允许 WiFi 连接后自动开启；运行中关闭后保持关闭
+volatile bool cameraEnableRequest = true;
+camera_fb_t *latestCameraFrame = NULL;
+// JPEG复制缓存：避免网页流与录像共享camera_fb_t导致花屏
+uint8_t *latestJpegBuffer = NULL;
+size_t latestJpegSize = 0;
+SemaphoreHandle_t cameraFrameMutex = NULL;
+SemaphoreHandle_t jpegMutex = NULL;
+
+// 电机指令异步队列：避免BLE回调阻塞录像/拍照时的运动控制
+TaskHandle_t motorTaskHandle = NULL;
+TaskHandle_t sdTaskHandle = NULL;
+TaskHandle_t webSocketTaskHandle = NULL;
+
+QueueHandle_t cameraFrameQueue = NULL;
+
+struct CameraFrameMsg {
+  uint8_t *buffer;
+  size_t length;
+  String path;
+};
+
+volatile int pendingMotorCmd = -1;
+
+volatile int pendingMotorSpeed = 0;
+
+// 摄像头异步启动状态：避免 esp_camera_init / OV5640 AF 初始化阻塞 WebServer。
+volatile bool cameraStarting = false;
+TaskHandle_t cameraStartTaskHandle = NULL;
+
+// 摄像头自动休眠管理
+// WiFi断开后关闭摄像头，降低充电待机功耗
+TaskHandle_t cameraIdleTaskHandle = NULL;
+uint32_t lastCameraWifiSeenTime = 0;
+const uint32_t CAMERA_IDLE_TIMEOUT_MS = 10000; // 无客户端10秒关闭摄像头
+
+
+// ---------- OV5640 自动对焦状态 ----------
+// OV5640 与 OV2640 共用 XIAO ESP32-S3 Sense 摄像头接口引脚；
+// 自动对焦功能仅在安装 ESP32_OV5640_AF 库且实际连接 OV5640 时可用。
+#if HAS_OV5640_AF_LIB
+OV5640 ov5640 = OV5640();
+#endif
+bool ov5640AfReady = false;                           // OV5640 AF 固件是否初始化成功
+bool ov5640AfTriedInit = false;                       // 是否已经尝试初始化 AF
+String ov5640AfLastStatus = "未初始化";               // 最近一次 AF 状态文本
+int ov5640LastFwStatus = -2;                          // 最近一次 AF 固件状态码
+
+
+// ====================== MicroSD / 录像 / 麦克风状态 =========================
+bool sdReady = false;
+
+// SD访问互斥锁，避免录像/拍照/ZIP同时访问SD
+SemaphoreHandle_t sdMutex = NULL;
+bool videoRecording = false;
+File videoFile;
+String currentVideoPath = "";
+uint32_t videoFrameCount = 0;
+size_t videoBytesWritten = 0;
+uint32_t videoIntervalMs = 200;
+uint32_t videoDurationMs = 10000;
+uint32_t videoStartMs = 0;
+uint32_t videoLastFrameMs = 0;
+int DEFAULT_VIDEO_FPS = 5;
+int DEFAULT_VIDEO_SECONDS = 10;
+
+uint32_t lastVideoElapsedMs = 0;
+float lastActualVideoFps = 0.0f;
+uint32_t lastVideoFrameCount = 0;
+size_t lastVideoBytesWritten = 0;
+String lastVideoPath = "";
+String lastVideoStopReason = "";
+bool videoStopEventPending = false;
+
+// ====================== 异步媒体任务 =========================
+volatile bool photoRequest = false;
+String lastPhotoPath = "";
+size_t lastPhotoSize = 0;
+volatile bool photoDoneEventPending = false;
+volatile bool videoStartRequest = false;
+volatile uint8_t requestVideoFps = 5;
+volatile uint16_t requestVideoSeconds = 10;
+TaskHandle_t mediaTaskHandle = NULL;
+volatile bool zipExportRequest = false;
+volatile bool zipExporting = false;
+volatile bool zipExportReady = false;
+volatile uint8_t zipProgress = 0;
+volatile uint32_t zipTotalFiles = 0;
+volatile uint32_t zipDoneFiles = 0;
+String zipExportPath = "/export/media.zip";
+
+
+bool audioMicReady = false;
+bool audioRecording = false;
+bool videoHasAudio = false;
+uint32_t audioBytesWritten = 0;
+uint32_t lastAudioBytesWritten = 0;
+// ====================== 网页端日志输出 =========================
+bool logReadyForWeb = false;
+
+void logPrint(const String& rawMsg) {
+  String msg = rawMsg;
+
+  logBuffer += msg + "\n";
+
+  if (logBuffer.length() > 4096) {
+    logBuffer = logBuffer.substring(logBuffer.length() - 4096);
+  }
+
+  Serial.println(msg);
+
+  String wsMsg = msg;
+  webSocket.broadcastTXT(wsMsg);
+}
+
+void logPrintf(const char *fmt, ...) {
+  char buf[256];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(buf, sizeof(buf), fmt, args);
+  va_end(args);
+  logPrint(String(buf));
+}
+void earlyLogPrint(const String& msg) {
+  earlyLog += msg + "\n";
+  Serial.println(msg);  // 同时输出到串口
+}
+
+// ====================== WiFi AP 设置 =========================
+#if !__has_include("qrobot_wifi_config.h")
+#error "Copy include/qrobot_wifi_config.example.h to include/qrobot_wifi_config.h and set a private password."
+#endif
+#include "qrobot_wifi_config.h"
+
+static constexpr bool qrobotSameText(const char *left, const char *right) {
+  return *left == *right && (*left == '\0' || qrobotSameText(left + 1, right + 1));
+}
+
+static_assert(sizeof(QROBOT_AP_SSID) >= 2 && sizeof(QROBOT_AP_SSID) <= 33,
+              "QRobot Wi-Fi SSID must be 1 to 32 bytes.");
+static_assert(sizeof(QROBOT_AP_PASSWORD) >= 9 && sizeof(QROBOT_AP_PASSWORD) <= 64,
+              "QRobot Wi-Fi password must be 8 to 63 bytes.");
+static_assert(!qrobotSameText(QROBOT_AP_PASSWORD, "CHOOSE_A_UNIQUE_PASSWORD"),
+              "Set a private QRobot Wi-Fi password in include/qrobot_wifi_config.h.");
+
+const char* ap_ssid = QROBOT_AP_SSID;
+const char* ap_password = QROBOT_AP_PASSWORD;
+
+// ====================== 引脚定义 =========================
+// 606 最终引脚方案：GPIO7/8/9 留给已验证可用的 MicroSD；GPIO41/42 留给板载 PDM 麦克风。
+const int MOTOR1_DIR = 3;       // D2 / GPIO3，不变
+const int MOTOR1_PWM = 1;       // D0 / GPIO1，原 GPIO7
+const int MOTOR2_DIR = 4;       // D3 / GPIO4，不变
+const int MOTOR2_PWM = 6;       // D5 / GPIO6，不变
+const int MOTOR3_IN1 = 2;       // D1 / GPIO2，原 GPIO8
+const int MOTOR3_IN2 = 43;      // D6 / GPIO43，原 GPIO9
+const int BATTERY_ADC_PIN = 5;  // D4 / GPIO5，不变
+const int CAM_PWDN = 44;        // D7 / GPIO44，原 GPIO42
+
+// MicroSD：606 实际硬件已验证
+const int SD_SCK_PIN  = 7;      // D8 / GPIO7
+const int SD_MISO_PIN = 8;      // D9 / GPIO8
+const int SD_MOSI_PIN = 9;      // D10 / GPIO9
+const int SD_CS_PIN   = 21;     // GPIO21
+
+// XIAO ESP32-S3 Sense 板载 PDM 麦克风
+const int MIC_DATA_PIN = 41;    // PDM DATA
+const int MIC_CLK_PIN  = 42;    // PDM CLK
+
+// 电机 PWM 使用 4~7 通道，避开摄像头 LEDC_CHANNEL_0 / LEDC_TIMER_0。
+const int MOTOR1_LEDC_CH = 4;
+const int MOTOR2_LEDC_CH = 5;
+const int MOTOR3_IN1_LEDC_CH = 6;
+const int MOTOR3_IN2_LEDC_CH = 7;
+
+void setCameraPower(bool on) {
+  pinMode(CAM_PWDN, OUTPUT);
+  digitalWrite(CAM_PWDN, on ? LOW : HIGH);
+}
+
+// ====================== BLE UUID 定义 =========================
+#define SERVICE_UUID        "12345678-1234-1234-1234-1234567890ab"
+#define CHARACTERISTIC_UUID "abcd1234-abcd-1234-abcd-1234567890ab"
+
+// ====================== 命令常量定义 =========================
+#define CMD_STOP     00
+#define CMD_FORWARD  11
+#define CMD_BACKWARD 22
+#define CMD_LEFT     12
+#define CMD_RIGHT    21
+#define CMD_VIBRATION   13
+#define CMD_VIBRATION_STOP  31
+#define CMD_ALL_STOP  33
+#define CMD_GET_SPEED 87
+#define CMD_SET_SPEED 88
+#define CMD_SET_POWER 89
+#define CMD_GET_POWER 86
+#define CMD_BATTERY  99
+
+
+int DEFAULT_SPEED = 150; // 初始默认电机速度
+int DEFAULT_POWER = 255; // 初始振动电机速度
+bool vibrationEnabled = false; // 振动开关状态
+
+// ====================== 电机控制函数 =========================
+void Motor1_Run(int speed) {
+  digitalWrite(MOTOR1_DIR, speed > 0 ? HIGH : LOW);
+  ledcWrite(MOTOR1_LEDC_CH, abs(speed));
+}
+
+void Motor2_Run(int speed) {
+  digitalWrite(MOTOR2_DIR, speed > 0 ? HIGH : LOW);
+  ledcWrite(MOTOR2_LEDC_CH, abs(speed));
+}
+
+void Motor3_Run(int power) {
+  power = constrain(power, -255, 255);
+
+  if (power == 0) {
+    ledcWrite(MOTOR3_IN1_LEDC_CH, 0);  // IN1
+    ledcWrite(MOTOR3_IN2_LEDC_CH, 0);  // IN2
+  } else if (power > 0) {
+    ledcWrite(MOTOR3_IN1_LEDC_CH, power);  // IN1 高，IN2 低（正转）
+    ledcWrite(MOTOR3_IN2_LEDC_CH, 0);
+  } else {
+    ledcWrite(MOTOR3_IN1_LEDC_CH, 0);
+    ledcWrite(MOTOR3_IN2_LEDC_CH, -power);  // IN1 低，IN2 高（反转）
+  }
+}
+
+
+void Motor_Car_Forward(int speed) { Motor1_Run(speed); Motor2_Run(speed); }
+void Motor_Car_Backward(int speed) { Motor1_Run(-speed); Motor2_Run(-speed); }
+void Motor_Car_Left(int speed) { Motor1_Run(-speed); Motor2_Run(speed); }
+void Motor_Car_Right(int speed) { Motor1_Run(speed); Motor2_Run(-speed); }
+void Motor_Car_Stop() { Motor1_Run(0); Motor2_Run(0); }
+void Vibration_On(int power) { Motor3_Run(power); }
+void Vibration_Off() { Motor3_Run(0); }
+void Motor_All_Stop() {
+  Motor1_Run(0); Motor2_Run(0);Motor3_Run(0);
+}
+
+
+// ====================== 异步电机指令处理 =========================
+void processMotorCommand() {
+  if (pendingMotorCmd < 0) return;
+
+  int cmd = pendingMotorCmd;
+  int speed = pendingMotorSpeed;
+  pendingMotorCmd = -1;
+
+  switch (cmd) {
+    case CMD_FORWARD: Motor_Car_Forward(speed); break;
+    case CMD_BACKWARD: Motor_Car_Backward(speed); break;
+    case CMD_LEFT: Motor_Car_Left(speed); break;
+    case CMD_RIGHT: Motor_Car_Right(speed); break;
+    case CMD_STOP: Motor_Car_Stop(); break;
+  }
+}
+
+// ====================== 电池电压读取 =========================
+float readBatteryVoltage() {
+    uint32_t sum=0;
+    for(int i=0;i<20;i++) {
+        sum += analogRead(BATTERY_ADC_PIN);
+        delay(2);
+    }
+    float adc=sum/20.0;
+    return adc*(3.3/4095.0)*2.116; // 2.116为显示电压/实测电压的调节系数
+  } 
+
+// ====================== 摄像头 HTTP 流处理 =========================
+
+bool updateLatestJpegBuffer(camera_fb_t *fb) {
+  if (!fb || fb->len == 0) return false;
+  if (!latestJpegBuffer || fb->len > 300000) {
+    if (latestJpegBuffer) free(latestJpegBuffer);
+    latestJpegBuffer = (uint8_t *)ps_malloc(300000);
+    if (!latestJpegBuffer) return false;
+  }
+  if (jpegMutex) {
+    xSemaphoreTake(jpegMutex, portMAX_DELAY);
+  }
+
+  memcpy(latestJpegBuffer, fb->buf, fb->len);
+  latestJpegSize = fb->len;
+
+  if (jpegMutex) {
+    xSemaphoreGive(jpegMutex);
+  }
+
+  return true;
+}
+
+
+
+static esp_err_t stream_handler(httpd_req_t *req) {
+  // 摄像头关闭时，不允许新建流连接。
+  if (!cameraOn || streamStopRequested) {
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    httpd_resp_set_type(req, "text/plain");
+    return httpd_resp_send(req, "Camera is off", HTTPD_RESP_USE_STRLEN);
+  }
+
+  camera_fb_t *fb = NULL;
+  esp_err_t res = ESP_OK;
+  char part_buf[64];
+
+  const int sockfd = httpd_req_to_sockfd(req);
+  activeStreamSockfd = sockfd;
+  activeStreamClients++;
+
+  res = httpd_resp_set_type(req, "multipart/x-mixed-replace; boundary=frame");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+
+  if (res != ESP_OK) {
+    activeStreamClients--;
+    if (activeStreamClients <= 0) {
+      activeStreamClients = 0;
+      activeStreamSockfd = -1;
+    }
+    return res;
+  }
+
+  while (!streamStopRequested && cameraOn) {
+
+    fb = esp_camera_fb_get();
+
+    if (!fb) {
+      if (streamStopRequested || !cameraOn) {
+        break;
+      }
+
+      delay(10);
+      continue;
+    }
+
+    if(cameraFrameMutex)
+    {
+      xSemaphoreTake(cameraFrameMutex, portMAX_DELAY);
+      updateLatestJpegBuffer(fb);
+      xSemaphoreGive(cameraFrameMutex);
+    }
+
+    res = httpd_resp_send_chunk(req, "--frame\r\n", strlen("--frame\r\n"));
+
+    if (res == ESP_OK) {
+      snprintf(
+        part_buf,
+        sizeof(part_buf),
+        "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n",
+        fb->len
+      );
+
+      res = httpd_resp_send_chunk(req, part_buf, strlen(part_buf));
+    }
+
+    if (res == ESP_OK) {
+      res = httpd_resp_send_chunk(req, (const char *)fb->buf, fb->len);
+    }
+
+    if (res == ESP_OK) {
+      res = httpd_resp_send_chunk(req, "\r\n", strlen("\r\n"));
+    }
+
+    if (fb) {
+      esp_camera_fb_return(fb);
+      fb = NULL;
+    }
+
+    if (res != ESP_OK) {
+      break;
+    }
+  }
+
+  // 双保险：异常路径下如果仍持有 fb，确保归还。
+  if (fb) {
+    esp_camera_fb_return(fb);
+    fb = NULL;
+  }
+
+  activeStreamClients--;
+
+  if (activeStreamClients <= 0) {
+    activeStreamClients = 0;
+    activeStreamSockfd = -1;
+  }
+
+  return res;
+}
+
+void startCameraServer() {
+  // 81 端口服务器只启动一次。
+  // 摄像头关闭时保留服务器本身，只关闭当前 /stream 会话。
+  // 这样再次开启摄像头时无需 stop/start httpd，手机端更稳定。
+  if (stream_httpd != NULL) {
+    return;
+  }
+
+  httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+  config.server_port = 81;
+  config.max_open_sockets = 4;
+  config.lru_purge_enable = true;
+
+  httpd_uri_t stream_uri = {
+    .uri = "/stream",
+    .method = HTTP_GET,
+    .handler = stream_handler,
+    .user_ctx = NULL
+  };
+
+  esp_err_t err = httpd_start(&stream_httpd, &config);
+
+  if (err == ESP_OK) {
+    httpd_register_uri_handler(stream_httpd, &stream_uri);
+    logPrint("[Camera] stream server started on port 81");
+  } else {
+    stream_httpd = NULL;
+    logPrintf("[Camera] stream server start failed: 0x%x", err);
+  }
+}
+
+// 主动终止当前手机/浏览器 MJPEG 长连接。
+// 这一步是解决“手机关闭摄像头后整个网页按钮失效”的关键。
+void closeActiveStreamConnection() {
+  if (stream_httpd == NULL) {
+    return;
+  }
+
+  // 关闭 81 端口服务器上的全部活动会话。
+  // 该服务器只提供 /stream，因此不会误伤 80 端口网页控制连接。
+  int clientFds[4] = {-1, -1, -1, -1};
+  size_t fdCount = 4;
+
+  if (httpd_get_client_list(stream_httpd, &fdCount, clientFds) == ESP_OK) {
+    for (size_t i = 0; i < fdCount; i++) {
+      if (clientFds[i] >= 0) {
+        httpd_sess_trigger_close(stream_httpd, clientFds[i]);
+      }
+    }
+  } else {
+    // 兼容兜底：至少关闭最近一个已知的流 socket。
+    int fd = activeStreamSockfd;
+    if (fd >= 0) {
+      httpd_sess_trigger_close(stream_httpd, fd);
+    }
+  }
+}
+
+// 等待 stream_handler 真正退出，避免在其仍使用 camera_fb 时 deinit 摄像头。
+bool waitForStreamClientsToExit(uint32_t timeoutMs = 1200) {
+  uint32_t start = millis();
+
+  while (activeStreamClients > 0 && (millis() - start) < timeoutMs) {
+    closeActiveStreamConnection();
+    delay(10);
+  }
+
+  return activeStreamClients == 0;
+}
+
+bool OV5640_StopFocus();
+
+String OV5640_FwStatusText(int rc) {
+#if HAS_OV5640_AF_LIB
+  if (rc == -1) {
+    return "异常";
+  }
+
+  if (rc == FW_STATUS_S_FOCUSED) {
+    return "已对焦";
+  }
+
+  if (rc == FW_STATUS_S_FOCUSING) {
+    return "对焦中";
+  }
+#endif
+
+  if (rc < 0) {
+    return ov5640AfLastStatus;
+  }
+
+  return "状态0x" + String((uint8_t)rc, HEX);
+}
+
+int OV5640_ReadFwStatus() {
+#if HAS_OV5640_AF_LIB
+  if (!ov5640AfReady) {
+    return -2;
+  }
+
+  int rc = (int)ov5640.getFWStatus();
+  ov5640LastFwStatus = rc;
+  ov5640AfLastStatus = OV5640_FwStatusText(rc);
+  return rc;
+#else
+  return -2;
+#endif
+}
+
+bool OV5640_InitAutoFocus(bool verbose) {
+  ov5640AfTriedInit = true;
+
+#if HAS_OV5640_AF_LIB
+  sensor_t *s = esp_camera_sensor_get();
+  if (!s) {
+    ov5640AfReady = false;
+    ov5640AfLastStatus = "传感器未就绪";
+    if (verbose) logPrint("[OV5640_AF] sensor not ready");
+    return false;
+  }
+
+  ov5640.start(s);
+
+  int ret = ov5640.focusInit();
+  if (ret != 0) {
+    ov5640AfReady = false;
+    ov5640AfLastStatus = "初始化失败";
+    if (verbose) logPrintf("[OV5640_AF] focusInit failed: %d", ret);
+    return false;
+  }
+
+  ov5640AfReady = true;
+  ov5640AfLastStatus = "初始化成功";
+
+  // 默认进入自动对焦模式。对焦时画面可能短暂停顿，这是 OV5640 AF 的正常现象。
+  ret = ov5640.autoFocusMode();
+  if (ret == 0) {
+    ov5640AfLastStatus = "自动对焦";
+    if (verbose) logPrint("[OV5640_AF] auto focus enabled");
+  } else {
+    ov5640AfLastStatus = "自动对焦失败";
+    if (verbose) logPrintf("[OV5640_AF] autoFocusMode failed: %d", ret);
+  }
+
+  OV5640_ReadFwStatus();
+  return ret == 0;
+#else
+  ov5640AfReady = false;
+  ov5640AfLastStatus = "对焦库未安装";
+  if (verbose) {
+    logPrint("[OV5640_AF] ESP32_OV5640_AF library not installed, autofocus disabled");
+  }
+  return false;
+#endif
+}
+
+bool OV5640_StartSingleFocus() {
+  if (!cameraOn) {
+    ov5640AfLastStatus = "摄像头未开启";
+    return false;
+  }
+
+#if HAS_OV5640_AF_LIB
+  if (!ov5640AfReady) {
+    OV5640_InitAutoFocus(false);
+  }
+#endif
+
+  sensor_t *s = esp_camera_sensor_get();
+  if (!s) {
+    ov5640AfLastStatus = "传感器未就绪";
+    return false;
+  }
+
+  // OV5640 AF 固件寄存器：0x03 触发一次对焦。
+  s->set_reg(s, 0x3022, 0xff, 0x06);
+  delay(80);
+  int ret = s->set_reg(s, 0x3022, 0xff, 0x03);
+  ov5640AfLastStatus = (ret == 0) ? "单次对焦" : "单次对焦失败";
+  if (ret == 0) {
+    logPrint("[OV5640_AF] single focus triggered");
+  } else {
+    logPrintf("[OV5640_AF] single focus failed: %d", ret);
+  }
+  return ret == 0;
+}
+
+bool OV5640_WaitAndLockAfterSingleFocus(uint32_t timeoutMs = 1500) {
+#if HAS_OV5640_AF_LIB
+  uint32_t startMs = millis();
+
+  while (millis() - startMs < timeoutMs) {
+    int fw = OV5640_ReadFwStatus();
+
+    // 已经对焦完成
+    if (fw == FW_STATUS_S_FOCUSED) {
+      break;
+    }
+
+    // 如果仍在对焦，继续等
+    delay(50);
+  }
+#else
+  delay(800);
+#endif
+
+bool locked = OV5640_StopFocus();
+
+  if (locked) {
+    ov5640AfLastStatus = "单次对焦完成并锁定";
+    logPrint("[OV5640_AF] single focus done and locked");
+  } else {
+    ov5640AfLastStatus = "单次对焦后锁定失败";
+    logPrint("[OV5640_AF] single focus done but lock failed");
+  }
+
+  return locked;
+}
+
+
+bool OV5640_StartAutoFocus() {
+  if (!cameraOn) {
+    ov5640AfLastStatus = "摄像头未开启";
+    return false;
+  }
+
+#if HAS_OV5640_AF_LIB
+  if (!ov5640AfReady) {
+    return OV5640_InitAutoFocus(true);
+  }
+
+  int ret = ov5640.autoFocusMode();
+  ov5640AfLastStatus = (ret == 0) ? "自动对焦" : "自动对焦失败";
+  if (ret == 0) {
+    logPrint("[OV5640_AF] auto focus enabled");
+  } else {
+    logPrintf("[OV5640_AF] auto focus failed: %d", ret);
+  }
+  return ret == 0;
+#else
+  ov5640AfLastStatus = "对焦库未安装";
+  logPrint("[OV5640_AF] ESP32_OV5640_AF library not installed");
+  return false;
+
+
+// ====================== 高质量拍照（自动对焦） ======================
+bool takePhotoHighQuality(const String &path)
+{
+    sensor_t *s = esp_camera_sensor_get();
+
+    if(s)
+    {
+        // 高分辨率拍照
+        s->set_framesize(s, FRAMESIZE_UXGA);
+        s->set_quality(s, 5);
+
+        // OV5640 AF触发（带AF模组时有效）
+        s->set_reg(s, 0x3022, 0xff, 0x03);
+
+        delay(1000);
+    }
+
+    camera_fb_t *fb = esp_camera_fb_get();
+
+    if(!fb)
+    {
+        return false;
+    }
+
+    File file = SD.open(path, FILE_WRITE);
+
+    if(!file)
+    {
+        esp_camera_fb_return(fb);
+        return false;
+    }
+
+    file.write(fb->buf, fb->len);
+    file.close();
+
+    esp_camera_fb_return(fb);
+
+    return true;
+}
+#endif
+}
+
+bool OV5640_StopFocus() {
+  if (!cameraOn) {
+    ov5640AfLastStatus = "摄像头未开启";
+    return false;
+  }
+
+  sensor_t *s = esp_camera_sensor_get();
+  if (!s) {
+    ov5640AfLastStatus = "传感器未就绪";
+    return false;
+  }
+
+  // OV5640 AF 固件寄存器：0x06 停止并保持当前焦点。
+  int ret = s->set_reg(s, 0x3022, 0xff, 0x06);
+  ov5640AfLastStatus = (ret == 0) ? "已锁定" : "锁定失败";
+  if (ret == 0) {
+    logPrint("[OV5640_AF] focus stopped and locked");
+  } else {
+    logPrintf("[OV5640_AF] focus stop failed: %d", ret);
+  }
+  return ret == 0;
+}
+
+// ================ 摄像头初始化设置函数封装 =================
+bool initCamera() {
+  camera_config_t config;
+  config.ledc_channel = LEDC_CHANNEL_0;
+  config.ledc_timer = LEDC_TIMER_0;
+  config.pin_d0 = 15;
+  config.pin_d1 = 17;
+  config.pin_d2 = 18;
+  config.pin_d3 = 16;
+  config.pin_d4 = 14;
+  config.pin_d5 = 12;
+  config.pin_d6 = 11;
+  config.pin_d7 = 48;
+  config.pin_xclk = 10;
+  config.pin_pclk = 13;
+  config.pin_vsync = 38;
+  config.pin_href = 47;
+  config.pin_sccb_sda = 40;
+  config.pin_sccb_scl = 39;
+  config.pin_pwdn = CAM_PWDN; // 摄像头 PWDN/电源控制已迁移到 D7 / GPIO44
+  config.pin_reset = -1;
+  config.xclk_freq_hz = 20000000;
+  config.frame_size = FRAMESIZE_VGA;       // 默认，稍后会从 NVS 读取覆盖
+  config.pixel_format = PIXFORMAT_JPEG;
+  config.grab_mode = CAMERA_GRAB_LATEST;
+  config.fb_location = CAMERA_FB_IN_PSRAM;
+  config.jpeg_quality = 15;
+  config.fb_count = 2;
+
+  // 恢复摄像头配置（翻转、镜像、图像质量、分辨率）
+  preferences.begin("camera", true);
+  bool rotate = preferences.getBool("rotate", 0);
+  bool mirror = preferences.getBool("mirror", 0);
+  int quality = preferences.getInt("quality", 10);
+  int framesize = preferences.getInt("framesize", 8);
+  preferences.end();
+
+  // 设置 fb_count：高分辨率用 1，否则用 2
+  config.jpeg_quality = quality;
+  config.frame_size = (framesize_t)framesize;
+  config.fb_count = (framesize >= 12) ? 1 : 2;
+
+  esp_err_t err = esp_camera_init(&config);
+  if (err != ESP_OK) {
+    logPrintf("Camera init failed with error 0x%x", err);
+    return false;
+  }
+
+  sensor_t* s = esp_camera_sensor_get();
+  if (s) {
+    if (s->id.PID == OV5640_PID) {
+      logPrint("[Camera] OV5640 detected");
+    } else {
+      logPrint("[Camera] OV2640 detected");
+    }
+    s->set_vflip(s, rotate);
+    s->set_hmirror(s, mirror);
+    s->set_quality(s, quality);
+    s->set_framesize(s, (framesize_t)framesize);
+  }
+
+  // 这里只完成摄像头基本初始化。
+  // OV5640 AF 初始化可能耗时数秒，改由启动任务在 cameraOn=true 后继续后台执行。
+  startCameraServer();  // 81端口服务器仅首次启动
+  return true;
+}
+
+
+// ====================== MicroSD / 拍照 / 录像 / 音频 =========================
+// MicroSD、拍照与 MJPEG 录像
+// ============================================================
+// 说明：
+// 1. 拍照保存为 JPEG：/photos/P_xxxxxxxx.jpg；
+// 2. 录像保存为 MJPEG-AVI：/videos/V_xxxxxxxx.avi；
+// 3. 若麦克风初始化成功，AVI 内同时写入 16 kHz / 16-bit / mono PCM 音频流；
+// 4. 若需要在电脑上转为 MP4，可用 ffmpeg：
+//    ffmpeg -i V_xxxxxxxx.avi -c:v copy -c:a aac output.mp4
+
+bool initSDCard() {
+
+  if (sdMutex == NULL) {
+    sdMutex = xSemaphoreCreateMutex();
+  }
+
+  if (cameraFrameQueue == NULL) {
+    cameraFrameQueue = xQueueCreate(4, sizeof(CameraFrameMsg));
+  }
+
+  if (sdMutex == NULL) {
+    sdMutex = xSemaphoreCreateMutex();
+  }
+
+  SPI.begin(SD_SCK_PIN, SD_MISO_PIN, SD_MOSI_PIN, SD_CS_PIN);
+
+  if (!SD.begin(SD_CS_PIN, SPI, 50000000)) {
+    sdReady = false;
+    earlyLogPrint("[SD] MicroSD init failed");
+    return false;
+  }
+
+  uint8_t cardType = SD.cardType();
+  if (cardType == CARD_NONE) {
+    sdReady = false;
+    earlyLogPrint("[SD] No MicroSD card detected");
+    return false;
+  }
+
+  SD.mkdir("/photos");
+  SD.mkdir("/videos");
+
+  sdReady = true;
+
+  uint64_t cardSizeMB = SD.cardSize() / (1024ULL * 1024ULL);
+  Serial.printf("[SD] MicroSD ready, size=%llu MB\n", (unsigned long long)cardSizeMB);
+  return true;
+}
+
+String makeFileName(const char *dir, const char *prefix, const char *ext) {
+  char path[64];
+  snprintf(path, sizeof(path), "%s/%s_%08lu.%s", dir, prefix, (unsigned long)millis(), ext);
+  return String(path);
+}
+
+bool saveJpegFrameToFile(const String &path, camera_fb_t *fb) {
+  if (!sdReady || !fb || fb->len == 0) return false;
+
+  if (sdMutex) xSemaphoreTake(sdMutex, portMAX_DELAY);
+
+  File file = SD.open(path, FILE_WRITE);
+  if (!file) {
+    if (sdMutex) xSemaphoreGive(sdMutex);
+    return false;
+  }
+
+  size_t written = file.write(fb->buf, fb->len);
+  
+
+  file.close();
+
+  if (sdMutex) xSemaphoreGive(sdMutex);
+
+  return written == fb->len;
+}
+
+void writeLE16(File &f, uint16_t v) {
+  f.write((uint8_t)(v & 0xFF));
+  f.write((uint8_t)((v >> 8) & 0xFF));
+}
+
+void writeLE32(File &f, uint32_t v) {
+  f.write((uint8_t)(v & 0xFF));
+  f.write((uint8_t)((v >> 8) & 0xFF));
+  f.write((uint8_t)((v >> 16) & 0xFF));
+  f.write((uint8_t)((v >> 24) & 0xFF));
+}
+
+uint32_t aviMoviSizePos = 0;
+uint32_t aviRiffSizePos = 0;
+uint32_t aviFrameCountPos = 0;
+uint32_t aviTotalFrameCountPos = 0;
+uint32_t aviMoviStartPos = 0;
+uint32_t aviMicroSecPerFramePos = 0;
+uint32_t aviStrhScalePos = 0;
+uint32_t aviStrhRatePos = 0;
+uint32_t aviAudioLengthPos = 0;
+
+struct AviIndexEntry {
+  uint32_t id;
+  uint32_t flags;
+  uint32_t offset;
+  uint32_t size;
+};
+
+std::vector<AviIndexEntry> aviIndex;
+
+void writeFourCC(File &f, const char *s);
+void writeLE16(File &f, uint16_t v);
+void writeLE32(File &f, uint32_t v);
+
+
+bool writeAviFrameBuffer(File &f, const uint8_t *buf, size_t len) {
+  if (!buf || len == 0) return false;
+
+  if (sdMutex) xSemaphoreTake(sdMutex, portMAX_DELAY);
+
+  // idx1 offset 从 movi 数据区开始计算
+  uint32_t offset = f.position() - aviMoviStartPos;
+  writeFourCC(f, "00dc");
+  writeLE32(f, len);
+  size_t written = f.write(buf, len);
+  if (len & 1) f.write((uint8_t)0);
+
+  if (sdMutex) xSemaphoreGive(sdMutex);
+  AviIndexEntry idx;
+  idx.id = 0x63643030;
+  idx.flags = 0x10;
+  idx.offset = offset;
+  idx.size = len;
+  aviIndex.push_back(idx);
+  return written == len;
+}
+
+// ---------- AVI 音频参数：PCM，16 kHz，16-bit，单声道 ----------
+const uint32_t AUDIO_SAMPLE_RATE = 16000;
+const uint16_t AUDIO_BITS_PER_SAMPLE = 16;
+const uint16_t AUDIO_CHANNELS = 1;
+const uint16_t AUDIO_BLOCK_ALIGN = AUDIO_CHANNELS * AUDIO_BITS_PER_SAMPLE / 8;
+const uint32_t AUDIO_BYTE_RATE = AUDIO_SAMPLE_RATE * AUDIO_BLOCK_ALIGN;
+const size_t AUDIO_CHUNK_BYTES = 4096;
+const uint8_t AUDIO_GAIN_SHIFT = 0;  // 0=不放大，1=约 2 倍，2=约 4 倍，过大可能削波
+int16_t audioBuffer[AUDIO_CHUNK_BYTES / 2];
+#define MIC_I2S_PORT I2S_NUM_0
+
+
+void writeFourCC(File &f, const char *s) {
+  f.write((const uint8_t *)s, 4);
+}
+
+bool initAudioMic() {
+  if (audioMicReady) return true;
+
+  i2s_config_t i2s_config;
+  memset(&i2s_config, 0, sizeof(i2s_config));
+  i2s_config.mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX | I2S_MODE_PDM);
+  i2s_config.sample_rate = AUDIO_SAMPLE_RATE;
+  i2s_config.bits_per_sample = I2S_BITS_PER_SAMPLE_16BIT;
+  i2s_config.channel_format = I2S_CHANNEL_FMT_ONLY_LEFT;
+  i2s_config.communication_format = I2S_COMM_FORMAT_STAND_I2S;
+  i2s_config.intr_alloc_flags = ESP_INTR_FLAG_LEVEL1;
+  i2s_config.dma_buf_count = 12;
+  i2s_config.dma_buf_len = 1024;
+  i2s_config.use_apll = false;
+  i2s_config.tx_desc_auto_clear = false;
+  i2s_config.fixed_mclk = 0;
+
+  esp_err_t err = i2s_driver_install(MIC_I2S_PORT, &i2s_config, 0, NULL);
+  if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+    earlyLogPrint(String("[AUDIO] I2S driver install failed: 0x") + String((uint32_t)err, HEX));
+    audioMicReady = false;
+    return false;
+  }
+
+  i2s_pin_config_t pin_config;
+  memset(&pin_config, 0, sizeof(pin_config));
+  pin_config.bck_io_num = I2S_PIN_NO_CHANGE;
+  pin_config.ws_io_num = MIC_CLK_PIN;
+  pin_config.data_out_num = I2S_PIN_NO_CHANGE;
+  pin_config.data_in_num = MIC_DATA_PIN;
+
+  err = i2s_set_pin(MIC_I2S_PORT, &pin_config);
+  if (err != ESP_OK) {
+    earlyLogPrint(String("[AUDIO] I2S set pin failed: 0x") + String((uint32_t)err, HEX));
+    audioMicReady = false;
+    return false;
+  }
+
+  err = i2s_set_clk(MIC_I2S_PORT,
+                    AUDIO_SAMPLE_RATE,
+                    I2S_BITS_PER_SAMPLE_16BIT,
+                    I2S_CHANNEL_MONO);
+  if (err != ESP_OK) {
+    earlyLogPrint(String("[AUDIO] I2S set clk failed: 0x") + String((uint32_t)err, HEX));
+    audioMicReady = false;
+    return false;
+  }
+
+  i2s_zero_dma_buffer(MIC_I2S_PORT);
+  audioMicReady = true;
+  earlyLogPrint("[AUDIO] PDM mic ready: 16 kHz, 16-bit, mono");
+  return true;
+}
+
+void applyAudioGain(int16_t *samples, size_t sampleCount) {
+  if (AUDIO_GAIN_SHIFT == 0) return;
+
+  for (size_t i = 0; i < sampleCount; i++) {
+    int32_t v = ((int32_t)samples[i]) << AUDIO_GAIN_SHIFT;
+    if (v > 32767) v = 32767;
+    if (v < -32768) v = -32768;
+    samples[i] = (int16_t)v;
+  }
+}
+
+void writeAviHeader(File &f, uint16_t width, uint16_t height, uint8_t fps, bool enableAudio) {
+  aviRiffSizePos = 4;
+  aviAudioLengthPos = 0;
+
+  const uint32_t avihChunkTotal = 8 + 56;
+  const uint32_t videoStrlListSize = 116;
+  const uint32_t videoStrlListTotal = 8 + videoStrlListSize;
+  const uint32_t audioStrlListSize = 92;
+  const uint32_t audioStrlListTotal = 8 + audioStrlListSize;
+  const uint32_t hdrlListSize = 4 + avihChunkTotal + videoStrlListTotal + (enableAudio ? audioStrlListTotal : 0);
+
+  writeFourCC(f, "RIFF");
+  writeLE32(f, 0);          // RIFF size，停止录像时回填
+  writeFourCC(f, "AVI ");
+
+  // LIST hdrl
+  writeFourCC(f, "LIST");
+  writeLE32(f, hdrlListSize);
+  writeFourCC(f, "hdrl");
+
+  // avih
+  writeFourCC(f, "avih");
+  writeLE32(f, 56);
+  aviMicroSecPerFramePos = f.position();
+  writeLE32(f, 1000000UL / fps);  // 先写目标帧率，停止录像时回填实际帧率
+  // MJPEG AVI 给出合理最大数据率，提高 mpv/VLC 兼容性
+  writeLE32(f, width * height * 3 * fps);
+  writeLE32(f, 0);                // dwPaddingGranularity
+  writeLE32(f, 0x10);             // AVIF_HASINDEX，这里不强依赖索引，保留原写法
+  aviTotalFrameCountPos = f.position();
+  writeLE32(f, 0);                // total frames，停止录像时回填
+  writeLE32(f, 0);                // initial frames
+  writeLE32(f, enableAudio ? 2 : 1);  // streams
+  writeLE32(f, 0);                // suggested buffer size
+  writeLE32(f, width);
+  writeLE32(f, height);
+  writeLE32(f, 0);
+  writeLE32(f, 0);
+  writeLE32(f, 0);
+  writeLE32(f, 0);
+
+  // LIST strl：视频流 00dc
+  writeFourCC(f, "LIST");
+  writeLE32(f, videoStrlListSize);
+  writeFourCC(f, "strl");
+
+  // strh：视频流头
+  writeFourCC(f, "strh");
+  writeLE32(f, 56);
+  writeFourCC(f, "vids");
+  writeFourCC(f, "MJPG");
+  writeLE32(f, 0);
+  writeLE16(f, 0);
+  writeLE16(f, 0);
+  writeLE32(f, 0);
+  aviStrhScalePos = f.position();
+  writeLE32(f, 1);      // scale，先写 1
+
+  aviStrhRatePos = f.position();
+  writeLE32(f, fps);    // rate，先写目标 fps，停止录像时回填实际 fps
+  writeLE32(f, 0);
+  aviFrameCountPos = f.position();
+  writeLE32(f, 0);      // stream length，停止录像时回填
+  writeLE32(f, 0);
+  writeLE32(f, 0xFFFFFFFF);
+  writeLE32(f, 0);
+  writeLE16(f, 0);
+  writeLE16(f, 0);
+  writeLE16(f, width);
+  writeLE16(f, height);
+
+  // strf：MJPEG 位图格式
+  writeFourCC(f, "strf");
+  writeLE32(f, 40);
+  writeLE32(f, 40);
+  writeLE32(f, width);
+  writeLE32(f, height);
+  writeLE16(f, 1);
+  // MJPEG 不属于 RGB24 未压缩位图，避免播放器误判
+  writeLE16(f, 0);
+  writeFourCC(f, "MJPG");
+  writeLE32(f, 0);
+  writeLE32(f, 0);
+  writeLE32(f, 0);
+  writeLE32(f, 0);
+  writeLE32(f, 0);
+
+  if (enableAudio) {
+    // LIST strl：音频流 01wb，PCM 16 kHz / 16-bit / mono
+    writeFourCC(f, "LIST");
+    writeLE32(f, audioStrlListSize);
+    writeFourCC(f, "strl");
+
+    // strh：音频流头
+    writeFourCC(f, "strh");
+    writeLE32(f, 56);
+    writeFourCC(f, "auds");
+    writeLE32(f, 0);                    // fccHandler，PCM 不需要 FourCC
+    writeLE32(f, 0);                    // flags
+    writeLE16(f, 0);
+    writeLE16(f, 0);
+    writeLE32(f, 0);                    // initial frames
+    writeLE32(f, AUDIO_BLOCK_ALIGN);    // scale
+    writeLE32(f, AUDIO_BYTE_RATE);      // rate，rate/scale = sample rate
+    writeLE32(f, 0);                    // start
+    aviAudioLengthPos = f.position();
+    writeLE32(f, 0);                    // length，停止录像时回填采样点数
+    writeLE32(f, AUDIO_CHUNK_BYTES);    // suggested buffer size
+    writeLE32(f, 0xFFFFFFFF);           // quality
+    writeLE32(f, AUDIO_BLOCK_ALIGN);    // sample size
+    writeLE16(f, 0);
+    writeLE16(f, 0);
+    writeLE16(f, 0);
+    writeLE16(f, 0);
+
+    // strf：WAVEFORMATEX，PCM 格式块大小为 16
+    writeFourCC(f, "strf");
+    writeLE32(f, 16);
+    writeLE16(f, 1);                    // WAVE_FORMAT_PCM
+    writeLE16(f, AUDIO_CHANNELS);
+    writeLE32(f, AUDIO_SAMPLE_RATE);
+    writeLE32(f, AUDIO_BYTE_RATE);
+    writeLE16(f, AUDIO_BLOCK_ALIGN);
+    writeLE16(f, AUDIO_BITS_PER_SAMPLE);
+  }
+
+  // LIST movi
+  writeFourCC(f, "LIST");
+  aviMoviSizePos = f.position();
+  writeLE32(f, 0);          // movi size，停止录像时回填
+  writeFourCC(f, "movi");
+  aviMoviStartPos = f.position();
+}
+
+bool writeAviFrame(File &f, camera_fb_t *fb) {
+  if (!fb || fb->len == 0) return false;
+
+  // idx1 offset 从 movi 数据区开始计算
+  uint32_t offset = f.position() - aviMoviStartPos;
+  writeFourCC(f, "00dc");
+  writeLE32(f, fb->len);
+
+  size_t written = f.write(fb->buf, fb->len); 
+
+  // AVI chunk 需要偶数字节对齐
+  if (fb->len & 1) {
+    f.write((uint8_t)0);
+  }
+
+  AviIndexEntry idx;
+  idx.id = 0x63643030;
+  idx.flags = 0x10;
+  idx.offset = offset;
+  idx.size = fb->len;
+  aviIndex.push_back(idx);
+
+  return written == fb->len;
+}
+
+bool writeAviAudioChunk(File &f, const uint8_t *data, size_t len) {
+  if (!videoHasAudio || !data || len == 0) return true;
+
+  // PCM 16-bit 单声道要求偶数字节。
+  if (len & 1) len--;
+  if (len == 0) return true;
+
+  uint32_t offset = f.position() - aviMoviStartPos;
+  writeFourCC(f, "01wb");
+  writeLE32(f, (uint32_t)len);
+
+  if (sdMutex) xSemaphoreTake(sdMutex, portMAX_DELAY);
+
+  size_t written = f.write(data, len);
+
+  // AVI chunk 需要偶数字节对齐。16-bit PCM 本身通常已对齐，这里保留保护。
+  if (len & 1) {
+    f.write((uint8_t)0);
+  }
+
+  if (sdMutex) xSemaphoreGive(sdMutex);
+
+  if (written == len) {
+
+    AviIndexEntry idx;
+    idx.id = 0x62773130;
+    idx.flags = 0x0;
+    idx.offset = offset;
+    idx.size = len;
+    aviIndex.push_back(idx);
+
+    audioBytesWritten += (uint32_t)len;
+
+    return true;
+
+  }
+
+  return false;
+}
+
+void Audio_StartRecording() {
+  audioBytesWritten = 0;
+  audioRecording = false;
+
+  if (!audioMicReady) {
+    logPrint("[AUDIO] mic not ready, AVI will be video-only");
+    return;
+  }
+
+  i2s_zero_dma_buffer(MIC_I2S_PORT);
+  audioRecording = true;
+  logPrint("[AUDIO] audio recording started");
+}
+
+void Audio_StopRecording() {
+  audioRecording = false;
+}
+
+bool Audio_UpdateRecording() {
+  if (!audioRecording || !videoHasAudio || !audioMicReady || !videoFile) {
+    return true;
+  }
+
+  // 一次最多取 4 个 chunk，避免音频读取占用过多主循环时间。
+  for (uint8_t i = 0; i < 8; i++) {
+    size_t bytesRead = 0;
+    esp_err_t err = i2s_read(MIC_I2S_PORT,
+                             (void *)audioBuffer,
+                             AUDIO_CHUNK_BYTES,
+                             &bytesRead,
+                             0);
+
+    if (err == ESP_ERR_TIMEOUT || bytesRead == 0) {
+      break;
+    }
+
+    if (err != ESP_OK) {
+      logPrintf("[AUDIO] I2S read failed: 0x%x", (unsigned int)err);
+      return false;
+    }
+
+    if (bytesRead & 1) bytesRead--;
+    applyAudioGain(audioBuffer, bytesRead / 2);
+
+    if (!writeAviAudioChunk(videoFile, (const uint8_t *)audioBuffer, bytesRead)) {
+      logPrint("[AUDIO] AVI audio write failed");
+      return false;
+    }
+  }
+
+  return true;
+}
+
+void finalizeAviFile(File &f, uint32_t frameCount, uint32_t elapsedMs, uint32_t audioBytes) {
+  if (sdMutex) xSemaphoreTake(sdMutex, portMAX_DELAY);
+
+  uint32_t fileSize = f.size();
+  uint32_t moviSize = fileSize - aviMoviSizePos - 4;
+
+  if (frameCount > 0 && elapsedMs > 0) {
+    lastVideoElapsedMs = elapsedMs;
+    lastActualVideoFps = frameCount * 1000.0f / elapsedMs;
+  } else {
+    lastVideoElapsedMs = elapsedMs;
+    lastActualVideoFps = 1.0f;
+  }
+
+  // 每帧间隔，单位：微秒
+  uint32_t usPerFrame = 1000000UL;
+  if (frameCount > 0 && elapsedMs > 0) {
+    usPerFrame = (uint32_t)(((uint64_t)elapsedMs * 1000ULL) / frameCount);
+    if (usPerFrame == 0) usPerFrame = 1;
+  }
+
+  // AVI stream rate/scale：fps = rate / scale
+  // 这里使用 scale=1000，rate=实际fps×1000，可表达小数帧率
+  uint32_t scale = 1000;
+  uint32_t rate = 1000;
+  if (frameCount > 0 && elapsedMs > 0) {
+    rate = (uint32_t)(((uint64_t)frameCount * 1000000ULL) / elapsedMs);
+    if (rate == 0) rate = 1;
+  }
+
+  // RIFF size
+  f.seek(aviRiffSizePos);
+  writeLE32(f, fileSize - 8);
+
+  // avih: microseconds per frame
+  f.seek(aviMicroSecPerFramePos);
+  writeLE32(f, usPerFrame);
+
+  // avih: total frames
+  f.seek(aviTotalFrameCountPos);
+  writeLE32(f, frameCount);
+
+  // strh: scale / rate
+  f.seek(aviStrhScalePos);
+  writeLE32(f, scale);
+
+  f.seek(aviStrhRatePos);
+  writeLE32(f, rate);
+
+  // strh: video stream length
+  f.seek(aviFrameCountPos);
+  writeLE32(f, frameCount);
+
+  // strh: audio stream length，单位为 AUDIO_BLOCK_ALIGN 对应的采样块数
+  if (videoHasAudio && aviAudioLengthPos > 0) {
+    f.seek(aviAudioLengthPos);
+    writeLE32(f, audioBytes / AUDIO_BLOCK_ALIGN);
+  }
+
+  // movi size
+  f.seek(aviMoviSizePos);
+  writeLE32(f, moviSize);
+
+  // 写入 AVI index
+  f.seek(fileSize);
+
+  writeFourCC(f, "idx1");
+  writeLE32(f, aviIndex.size() * 16);
+
+  for (auto &idx : aviIndex) {
+    writeLE32(f, idx.id);
+    writeLE32(f, idx.flags);
+    writeLE32(f, idx.offset);
+    writeLE32(f, idx.size);
+  }
+
+  uint32_t finalSize = f.position();
+
+  // 更新 RIFF 文件大小
+  f.seek(aviRiffSizePos);
+  writeLE32(f, finalSize - 8);
+
+  f.seek(finalSize);
+
+  if (sdMutex) xSemaphoreGive(sdMutex);
+}
+
+void Video_StopRecording(const char *reason) {
+  if (!videoRecording) return;
+
+  uint32_t elapsedMs = millis() - videoStartMs;
+
+  videoRecording = false;
+
+  Audio_UpdateRecording();
+  Audio_StopRecording();
+
+  if (videoFile) {
+    finalizeAviFile(videoFile, videoFrameCount, elapsedMs, audioBytesWritten);
+    // videoFile.flush();
+    videoFile.close();
+  }
+
+  // 保险清理：避免异常路径下 File 对象残留影响后续 ZIP 判断
+  videoFile = File();
+
+  lastVideoElapsedMs = elapsedMs;
+  lastActualVideoFps = 0.0f;
+
+  if (elapsedMs > 0) {
+    lastActualVideoFps = videoFrameCount * 1000.0f / elapsedMs;
+  }
+
+  lastVideoFrameCount = videoFrameCount;
+  lastVideoBytesWritten = videoBytesWritten;
+  lastAudioBytesWritten = audioBytesWritten;
+  lastVideoPath = currentVideoPath;
+  lastVideoStopReason = String(reason);
+
+  // 只有自动停止时，才让 /video/status 通知前端补日志
+  videoStopEventPending = (lastVideoStopReason != "manual stop");
+
+  logPrintf("[VIDEO] stopped: %s, file=%s, frames=%lu, video_bytes=%u, audio_bytes=%u, elapsed=%lu ms, actual_fps=%.2f",
+            reason,
+            currentVideoPath.c_str(),
+            (unsigned long)videoFrameCount,
+            (unsigned int)videoBytesWritten,
+            (unsigned int)audioBytesWritten,
+            (unsigned long)elapsedMs,
+            lastActualVideoFps);
+}
+
+bool Video_StartRecording(uint8_t fps, uint16_t seconds) {
+  if (!sdReady) {
+    logPrint("[VIDEO] SD not ready");
+    return false;
+  }
+
+  if (!cameraOn) {
+    logPrint("[VIDEO] Camera is off");
+    return false;
+  }
+
+  if (videoRecording) {
+    logPrint("[VIDEO] already recording");
+    return false;
+  }
+
+  fps = constrain(fps, 1, 60);           // 建议先使用 3~5 fps，避免写卡压力过大
+  seconds = constrain(seconds, 1, 300);  // 最大 5 min，防止误操作长时间占满卡
+
+  currentVideoPath = makeFileName("/videos", "V", "avi");
+  videoFile = SD.open(currentVideoPath, FILE_WRITE);
+
+  if (!videoFile) {
+    logPrint("[VIDEO] failed to open video file");
+    return false;
+  }
+
+  videoFrameCount = 0;
+  videoBytesWritten = 0;
+  aviIndex.clear();
+  audioBytesWritten = 0;
+  lastAudioBytesWritten = 0;
+  // 兼容 Android mpv / VLC：
+  // 部分播放器无法解析 ESP32 自写 AVI 中的 PCM 音频流，
+  // Windows Media Player 可以播放但跨平台播放器失败。
+  // 当前版本输出标准 MJPEG-only AVI。
+  videoHasAudio = audioMicReady;
+  videoIntervalMs = 1000UL / fps;
+  videoDurationMs = (uint32_t)seconds * 1000UL;
+  videoStartMs = millis();
+  videoLastFrameMs = 0;
+
+  sensor_t *s = esp_camera_sensor_get();
+
+  int savedFramesize = 8;
+
+  preferences.begin("camera", true);
+  savedFramesize = preferences.getInt("framesize", 8);
+  preferences.end();
+
+  framesize_t fs = (framesize_t)savedFramesize;
+
+  uint16_t aviWidth = 640;
+  uint16_t aviHeight = 480;
+
+  // 这里按常用分辨率做映射，默认 VGA
+  switch (fs) {
+    case FRAMESIZE_QQVGA: aviWidth = 160; aviHeight = 120; break;
+    case FRAMESIZE_QVGA:  aviWidth = 320; aviHeight = 240; break;
+    case FRAMESIZE_VGA:   aviWidth = 640; aviHeight = 480; break;
+    case FRAMESIZE_SVGA:  aviWidth = 800; aviHeight = 600; break;
+    case FRAMESIZE_XGA:   aviWidth = 1024; aviHeight = 768; break;
+    case FRAMESIZE_HD:    aviWidth = 1280; aviHeight = 720; break;
+    case FRAMESIZE_SXGA:  aviWidth = 1280; aviHeight = 1024; break;
+    case FRAMESIZE_UXGA:  aviWidth = 1600; aviHeight = 1200; break;
+    default:              aviWidth = 640; aviHeight = 480; break;
+  }
+
+
+  
+  writeAviHeader(videoFile, aviWidth, aviHeight, fps, videoHasAudio);
+
+  videoRecording = true;
+  Audio_StartRecording();
+
+  logPrintf("[VIDEO] recording started: file=%s, fps=%d, seconds=%d, audio=%s",
+            currentVideoPath.c_str(), fps, seconds, videoHasAudio ? "on" : "off");
+  return true;
+}
+
+void Video_UpdateRecording() {
+  if (!videoRecording) return;
+
+  static uint8_t audioCounter = 0;
+
+  audioCounter++;
+
+  if(audioCounter >= 3)
+  {
+      audioCounter = 0;
+
+      if (!Audio_UpdateRecording()) {
+          Video_StopRecording("audio write failed");
+          return;
+      }
+  }
+
+  uint32_t now = millis();
+
+  if (now - videoStartMs >= videoDurationMs) {
+    Video_StopRecording("duration reached");
+    return;
+  }
+
+  if(videoLastFrameMs != 0 &&
+    now - videoLastFrameMs < videoIntervalMs)
+  {
+      return;
+  }
+
+  videoLastFrameMs = now;
+
+  uint32_t t1 = millis();
+
+  uint8_t *jpeg = NULL;
+  size_t jpegSize = 0;
+
+  // 录像不能直接使用 latestJpegBuffer 指针。
+  // stream_handler 可能同时更新该缓存，直接写入会导致花屏/帧损坏。
+  // 这里复制一份独立 JPEG 数据给 AVI 写入。
+  if (jpegMutex) {
+    xSemaphoreTake(jpegMutex, portMAX_DELAY);
+  }
+
+  if (latestJpegBuffer && latestJpegSize > 0) {
+    jpegSize = latestJpegSize;
+    jpeg = (uint8_t *)ps_malloc(jpegSize);
+    if (jpeg) {
+      memcpy(jpeg, latestJpegBuffer, jpegSize);
+    }
+  }
+
+  if (jpegMutex) {
+    xSemaphoreGive(jpegMutex);
+  }
+
+  if (!jpeg || jpegSize == 0) {
+    logPrint("[VIDEO] no jpeg frame");
+    if (jpeg) free(jpeg);
+    return;
+  }
+
+#if VIDEO_DEBUG
+  logPrintf("[VIDEO] frame=%lu size=%u",
+            (unsigned long)videoFrameCount,
+            (unsigned int)jpegSize);
+#endif
+
+  uint32_t t2 = millis();
+
+  bool ok = writeAviFrameBuffer(videoFile, jpeg, jpegSize);
+
+  uint32_t t3 = millis();
+
+  free(jpeg);
+
+  if (ok) {
+    videoFrameCount++;
+    videoBytesWritten += jpegSize;
+  } else {
+    logPrint("[VIDEO] AVI frame write failed, stop recording");
+    Video_StopRecording("write failed");
+    return;
+  }
+
+
+
+  // 定期 flush，减少断电时文件损坏风险，但不要每帧 flush 以免降低速度。
+  if (videoFrameCount % 20 == 0) {
+    videoFile.flush();
+  }
+}
+
+void handleSDStatus() {
+  String json = "{";
+  json += "\"ready\":" + String(sdReady ? "true" : "false");
+
+  if (sdReady) {
+    json += ",\"card_size_mb\":" + String((uint32_t)(SD.cardSize() / (1024ULL * 1024ULL)));
+    json += ",\"used_mb\":" + String((uint32_t)(SD.usedBytes() / (1024ULL * 1024ULL)));
+    json += ",\"total_mb\":" + String((uint32_t)(SD.totalBytes() / (1024ULL * 1024ULL)));
+  }
+
+  json += ",\"recording\":" + String(videoRecording ? "true" : "false");
+  json += ",\"video_file\":\"" + currentVideoPath + "\"";
+  json += ",\"frames\":" + String(videoFrameCount);
+  json += ",\"has_audio\":" + String(videoHasAudio ? "true" : "false");
+  json += ",\"audio_bytes\":" + String((unsigned int)audioBytesWritten);
+  json += "}";
+
+  server.send(200, "application/json", json);
+}
+
+void handlePhotoCapture() {
+  if (!sdReady) {
+    server.send(500, "text/plain", "SD_NOT_READY");
+    return;
+  }
+  if (!cameraOn) {
+    server.send(409, "text/plain", "CAMERA_OFF");
+    return;
+  }
+  if (videoRecording && videoFile) {
+    server.send(409, "text/plain", "VIDEO_RECORDING");
+    return;
+  }
+  photoRequest = true;
+  server.send(202, "application/json", "{\"ok\":true,\"status\":\"capturing\"}");
+}
+
+
+void handlePhotoStatus() {
+  String json = "{";
+  json += "\"ok\":true,";
+  json += "\"done\":";
+  json += (lastPhotoSize > 0 ? "true" : "false");
+  json += ",\"path\":\"";
+  json += lastPhotoPath;
+  json += "\",";
+  json += "\"size\":";
+  json += String((unsigned int)lastPhotoSize);
+  json += "}";
+
+  server.send(200, "application/json", json);
+}
+
+void Video_LoadConfig() {
+  preferences.begin("video", true);
+
+  DEFAULT_VIDEO_FPS = preferences.getInt("fps", 5);
+  DEFAULT_VIDEO_SECONDS = preferences.getInt("seconds", 10);
+
+  preferences.end();
+
+  DEFAULT_VIDEO_FPS = constrain(DEFAULT_VIDEO_FPS, 1, 60);
+  DEFAULT_VIDEO_SECONDS = constrain(DEFAULT_VIDEO_SECONDS, 1, 300);
+}
+
+void Video_SaveConfig(int fps, int seconds) {
+  fps = constrain(fps, 1, 60);
+  seconds = constrain(seconds, 1, 300);
+
+  DEFAULT_VIDEO_FPS = fps;
+  DEFAULT_VIDEO_SECONDS = seconds;
+
+  preferences.begin("video", false);
+  preferences.putInt("fps", DEFAULT_VIDEO_FPS);
+  preferences.putInt("seconds", DEFAULT_VIDEO_SECONDS);
+  preferences.end();
+
+  logPrintf("[VIDEO] config saved: fps=%d, seconds=%d",
+            DEFAULT_VIDEO_FPS,
+            DEFAULT_VIDEO_SECONDS);
+}
+
+void handleVideoConfig() {
+  bool changed = false;
+
+  int fps = DEFAULT_VIDEO_FPS;
+  int seconds = DEFAULT_VIDEO_SECONDS;
+
+  if (server.hasArg("fps")) {
+    fps = constrain(server.arg("fps").toInt(), 1, 60);
+    changed = true;
+  }
+
+  if (server.hasArg("seconds")) {
+    seconds = constrain(server.arg("seconds").toInt(), 1, 300);
+    changed = true;
+  }
+
+  if (changed) {
+    Video_SaveConfig(fps, seconds);
+  }
+
+  String json = "{";
+  json += "\"ok\":true,";
+  json += "\"fps\":" + String(DEFAULT_VIDEO_FPS) + ",";
+  json += "\"seconds\":" + String(DEFAULT_VIDEO_SECONDS);
+  json += "}";
+
+  server.send(200, "application/json", json);
+}
+
+
+void handleVideoStart() {
+  int fps = DEFAULT_VIDEO_FPS;
+  int seconds = DEFAULT_VIDEO_SECONDS;
+  if (server.hasArg("fps")) fps = constrain(server.arg("fps").toInt(), 1, 60);
+  if (server.hasArg("seconds")) seconds = constrain(server.arg("seconds").toInt(), 1, 300);
+
+  Video_SaveConfig(fps, seconds);
+  requestVideoFps = fps;
+  requestVideoSeconds = seconds;
+  videoStartRequest = true;
+
+  server.send(202, "application/json", "{\"ok\":true,\"status\":\"starting\"}");
+}
+
+void handleVideoStop() {
+  if (!videoRecording) {
+    server.send(200, "text/plain", "VIDEO_NOT_RECORDING");
+    return;
+  }
+
+  Video_StopRecording("manual stop");
+
+  // 手动停止已经由 stopVideo() 前端函数输出日志，不需要 status 再重复提示
+  videoStopEventPending = false;
+
+  String json = "{";
+  json += "\"ok\":true,";
+  json += "\"file\":\"" + lastVideoPath + "\",";
+  json += "\"frames\":" + String(lastVideoFrameCount) + ",";
+  json += "\"bytes\":" + String((unsigned int)lastVideoBytesWritten) + ",";
+  json += "\"audio_bytes\":" + String((unsigned int)lastAudioBytesWritten) + ",";
+  json += "\"elapsed_ms\":" + String(lastVideoElapsedMs) + ",";
+  json += "\"actual_fps\":" + String(lastActualVideoFps, 2);
+  json += "}";
+
+  server.send(200, "application/json", json);
+}
+
+void handleVideoStatus() {
+  uint32_t elapsed = videoRecording ? (millis() - videoStartMs) : lastVideoElapsedMs;
+
+  float currentActualFps = 0.0f;
+  if (videoRecording && elapsed > 0) {
+    currentActualFps = videoFrameCount * 1000.0f / elapsed;
+  } else {
+    currentActualFps = lastActualVideoFps;
+  }
+
+  String json = "{";
+  json += "\"recording\":" + String(videoRecording ? "true" : "false") + ",";
+  json += "\"file\":\"" + currentVideoPath + "\",";
+  json += "\"frames\":" + String(videoFrameCount) + ",";
+  json += "\"bytes\":" + String((unsigned int)videoBytesWritten) + ",";
+  json += "\"has_audio\":" + String(videoHasAudio ? "true" : "false") + ",";
+  json += "\"audio_bytes\":" + String((unsigned int)audioBytesWritten) + ",";
+  json += "\"elapsed_ms\":" + String(elapsed) + ",";
+  json += "\"actual_fps\":" + String(currentActualFps, 2);
+
+  if (videoStopEventPending) {
+    json += ",\"stop_event\":true";
+    json += ",\"stop_reason\":\"" + lastVideoStopReason + "\"";
+    json += ",\"last_file\":\"" + lastVideoPath + "\"";
+    json += ",\"last_frames\":" + String(lastVideoFrameCount);
+    json += ",\"last_bytes\":" + String((unsigned int)lastVideoBytesWritten);
+    json += ",\"last_audio_bytes\":" + String((unsigned int)lastAudioBytesWritten);
+    json += ",\"last_elapsed_ms\":" + String(lastVideoElapsedMs);
+    json += ",\"last_actual_fps\":" + String(lastActualVideoFps, 2);
+  } else {
+    json += ",\"stop_event\":false";
+  }
+
+  json += "}";
+
+  server.send(200, "application/json", json);
+
+  // 只通知前端一次，避免日志重复刷屏
+  if (videoStopEventPending) {
+    videoStopEventPending = false;
+  }
+}
+
+void handleSDList() {
+  if (!sdReady) {
+    server.send(500, "text/plain", "SD_NOT_READY");
+    return;
+  }
+
+  String dirPath = "/";
+  if (server.hasArg("dir")) {
+    dirPath = server.arg("dir");
+    if (!dirPath.startsWith("/")) dirPath = "/" + dirPath;
+  }
+
+  File dir = SD.open(dirPath);
+  if (!dir || !dir.isDirectory()) {
+    server.send(404, "text/plain", "DIR_NOT_FOUND");
+    return;
+  }
+
+  String text;
+  File file = dir.openNextFile();
+  while (file) {
+    text += String(file.name());
+    if (!file.isDirectory()) {
+      text += "\t" + String((unsigned int)file.size()) + " bytes";
+    }
+    text += "\n";
+    file = dir.openNextFile();
+  }
+
+  server.send(200, "text/plain", text.length() ? text : "EMPTY");
+}
+
+void handleSDFile() {
+  if (!sdReady) {
+    server.send(500, "text/plain", "SD_NOT_READY");
+    return;
+  }
+
+  if (!server.hasArg("path")) {
+    server.send(400, "text/plain", "Missing path");
+    return;
+  }
+
+  String path = server.arg("path");
+  if (!path.startsWith("/")) path = "/" + path;
+
+  File file = SD.open(path, FILE_READ);
+  if (!file || file.isDirectory()) {
+    server.send(404, "text/plain", "FILE_NOT_FOUND");
+    return;
+  }
+
+  String filename = path.substring(path.lastIndexOf('/') + 1);
+
+  String contentType = "application/octet-stream";
+
+  if (path.endsWith(".jpg") || path.endsWith(".jpeg")) {
+    contentType = "image/jpeg";
+    // 照片默认在浏览器中打开，并保留原始文件名。
+    server.sendHeader("Content-Disposition", "inline; filename=\"" + filename + "\"");
+  } else if (path.endsWith(".avi")) {
+    // 当前录像文件为 MJPEG + PCM 封装的 AVI。
+    // 必须返回 AVI MIME，否则 Android WebView / DownloadManager
+    // 容易把 /sd/file?path=... 识别为 application/octet-stream，
+    // 最终保存成 .bin。
+    contentType = "video/x-msvideo";
+    server.sendHeader("Content-Disposition", "attachment; filename=\"" + filename + "\"");
+  } else if (path.endsWith(".mjpeg")) {
+    contentType = "video/x-motion-jpeg";
+    server.sendHeader("Content-Disposition", "attachment; filename=\"" + filename + "\"");
+  } else if (path.endsWith(".zip")) {
+    contentType = "application/zip";
+    server.sendHeader("Content-Disposition", "attachment; filename=\"" + filename + "\"");
+  } else {
+    contentType = "application/octet-stream";
+    server.sendHeader("Content-Disposition", "attachment; filename=\"" + filename + "\"");
+  }
+
+  server.streamFile(file, contentType);
+  file.close();
+}
+
+// ============================================================
+// SD 卡打包下载与分类清空
+// ============================================================
+
+
+
+uint32_t crc32Update(uint32_t crc, const uint8_t *data, size_t len) {
+  while (len--) {
+    crc ^= *data++;
+    for (uint8_t i = 0; i < 8; i++) {
+      crc = (crc & 1) ? (crc >> 1) ^ 0xEDB88320UL : (crc >> 1);
+    }
+  }
+  return crc;
+}
+
+struct ZipEntryInfo {
+  String name;
+  uint32_t crc;
+  uint32_t size;
+  uint32_t offset;
+};
+
+bool getFileCRCAndSize(const String &path, uint32_t &crcOut, uint32_t &sizeOut) {
+  File file = SD.open(path, FILE_READ);
+  if (!file || file.isDirectory()) {
+    return false;
+  }
+
+  uint8_t buf[512];
+  uint32_t crc = 0xFFFFFFFFUL;
+  uint32_t size = 0;
+
+  while (file.available()) {
+    size_t n = file.read(buf, sizeof(buf));
+    crc = crc32Update(crc, buf, n);
+    size += n;
+  }
+
+  file.close();
+
+  crcOut = crc ^ 0xFFFFFFFFUL;
+  sizeOut = size;
+  return true;
+}
+
+bool addFileToZip(File &zip,
+                  const String &fsPath,
+                  const String &zipName,
+                  std::vector<ZipEntryInfo> &entries) {
+  uint32_t crc = 0;
+  uint32_t size = 0;
+
+  if (!getFileCRCAndSize(fsPath, crc, size)) {
+    return false;
+  }
+
+  File in = SD.open(fsPath, FILE_READ);
+  if (!in || in.isDirectory()) {
+    return false;
+  }
+
+  ZipEntryInfo entry;
+  entry.name = zipName;
+  entry.crc = crc;
+  entry.size = size;
+  entry.offset = zip.position();
+
+  // Local file header
+  writeLE32(zip, 0x04034b50);
+  writeLE16(zip, 20);
+  writeLE16(zip, 0);
+  writeLE16(zip, 0);  // STORE，无压缩
+  writeLE16(zip, 0);
+  writeLE16(zip, 0);
+  writeLE32(zip, crc);
+  writeLE32(zip, size);
+  writeLE32(zip, size);
+  writeLE16(zip, zipName.length());
+  writeLE16(zip, 0);
+  zip.print(zipName);
+
+  uint8_t buf[512];
+  while (in.available()) {
+    size_t n = in.read(buf, sizeof(buf));
+    zip.write(buf, n);
+    vTaskDelay(1);
+  }
+
+  in.close();
+  entries.push_back(entry);
+
+  // 更新ZIP生成进度：20%~95%
+  zipDoneFiles++;
+  if (zipTotalFiles > 0) {
+    zipProgress = 20 + (uint8_t)((zipDoneFiles * 75) / zipTotalFiles);
+    if (zipProgress > 95) zipProgress = 95;
+  }
+
+  return true;
+}
+
+uint32_t countDirFiles(const String &dirPath) {
+  File dir = SD.open(dirPath);
+  if (!dir || !dir.isDirectory()) return 0;
+
+  uint32_t count = 0;
+  File file = dir.openNextFile();
+
+  while (file) {
+    if (!file.isDirectory()) {
+      count++;
+    }
+    file.close();
+    file = dir.openNextFile();
+  }
+
+  dir.close();
+  return count;
+}
+
+void addDirFilesToZip(File &zip,
+                      const String &dirPath,
+                      const String &zipPrefix,
+                      std::vector<ZipEntryInfo> &entries) {
+  File dir = SD.open(dirPath);
+  if (!dir || !dir.isDirectory()) {
+    return;
+  }
+
+  File file = dir.openNextFile();
+  while (file) {
+    String path = String(file.name());
+    bool isDir = file.isDirectory();
+    file.close();
+
+    // 有些 SD 库返回完整路径，有些只返回文件名，这里兼容处理
+    if (!path.startsWith("/")) {
+      path = dirPath + "/" + path;
+    }
+
+    if (!isDir) {
+      String filename = path.substring(path.lastIndexOf('/') + 1);
+      String zipName = zipPrefix + "/" + filename;
+      addFileToZip(zip, path, zipName, entries);
+    }
+
+    file = dir.openNextFile();
+  }
+
+  dir.close();
+}
+
+bool buildMediaZip(const String &zipPath, uint32_t &entryCountOut) {
+  if (sdMutex) xSemaphoreTake(sdMutex, portMAX_DELAY);
+
+  SD.mkdir("/export");
+  SD.remove(zipPath);
+
+  File zip = SD.open(zipPath, FILE_WRITE);
+  if (!zip) {
+    return false;
+  }
+
+  std::vector<ZipEntryInfo> entries;
+
+  addDirFilesToZip(zip, "/photos", "photos", entries);
+  addDirFilesToZip(zip, "/videos", "videos", entries);
+
+  uint32_t centralDirOffset = zip.position();
+
+  for (const auto &entry : entries) {
+    writeLE32(zip, 0x02014b50);
+    writeLE16(zip, 20);
+    writeLE16(zip, 20);
+    writeLE16(zip, 0);
+    writeLE16(zip, 0);  // STORE，无压缩
+    writeLE16(zip, 0);
+    writeLE16(zip, 0);
+    writeLE32(zip, entry.crc);
+    writeLE32(zip, entry.size);
+    writeLE32(zip, entry.size);
+    writeLE16(zip, entry.name.length());
+    writeLE16(zip, 0);
+    writeLE16(zip, 0);
+    writeLE16(zip, 0);
+    writeLE16(zip, 0);
+    writeLE32(zip, 0);
+    writeLE32(zip, entry.offset);
+    zip.print(entry.name);
+  }
+
+  uint32_t centralDirSize = zip.position() - centralDirOffset;
+
+  // End of central directory
+  writeLE32(zip, 0x06054b50);
+  writeLE16(zip, 0);
+  writeLE16(zip, 0);
+  writeLE16(zip, entries.size());
+  writeLE16(zip, entries.size());
+  writeLE32(zip, centralDirSize);
+  writeLE32(zip, centralDirOffset);
+  writeLE16(zip, 0);
+
+  zip.close();
+
+  entryCountOut = entries.size();
+
+  if (sdMutex) xSemaphoreGive(sdMutex);
+
+  return true;
+}
+
+
+// ====================== 分块下载，避免 streamFile 长时间占用 WebServer ======================
+void streamFileChunked(File &file, const char *contentType, const char *downloadName) {
+  if (sdMutex) xSemaphoreTake(sdMutex, portMAX_DELAY);
+
+  WiFiClient client = server.client();
+
+  uint32_t totalSize = file.size();
+
+  String header = String("HTTP/1.1 200 OK\r\n") +
+                  "Content-Type: " + contentType + "\r\n" +
+                  "Content-Disposition: attachment; filename=\"" + downloadName + "\"\r\n" +
+                  "Content-Length: " + String(totalSize) + "\r\n" +
+                  "Connection: close\r\n\r\n";
+
+  client.print(header);
+
+  uint8_t buffer[4096];
+
+  while (file.available()) {
+    size_t len = file.read(buffer, sizeof(buffer));
+
+    if (len > 0) {
+      client.write(buffer, len);
+    }
+
+    // 主动释放CPU，让BLE、电机、WiFi任务继续运行
+    delay(1);
+    yield();
+  }
+
+  file.close();
+
+  if (sdMutex) xSemaphoreGive(sdMutex);
+}
+
+void handleSDExport() {
+  if (!sdReady) {
+    server.send(500, "text/plain", "SD_NOT_READY");
+    return;
+  }
+
+  // 防止录像状态异常残留导致无法打包：
+  // 只有录像状态有效且文件仍打开时才认为正在录像。
+  if (videoRecording && videoFile) {
+    server.send(409, "text/plain", "VIDEO_RECORDING");
+    return;
+  }
+
+  if (zipExporting) {
+    server.send(200, "application/json", "{\"ok\":true,\"status\":\"generating\"}");
+    return;
+  }
+
+  // 第一次点击只触发后台生成ZIP，不在HTTP线程中读写SD
+  if (!zipExportReady) {
+    zipExportRequest = true;
+    server.send(202, "application/json", "{\"ok\":true,\"status\":\"start_generate\"}");
+    return;
+  }
+
+  File file = SD.open(zipExportPath, FILE_READ);
+  if (!file) {
+    zipExportReady = false;
+    server.send(500, "text/plain", "ZIP_OPEN_FAILED");
+    return;
+  }
+
+  streamFileChunked(file, "application/zip", "media.zip");
+}
+
+uint32_t deleteDirContents(const String &dirPath) {
+  File dir = SD.open(dirPath);
+  if (!dir || !dir.isDirectory()) {
+    return 0;
+  }
+
+  uint32_t deletedCount = 0;
+
+  File file = dir.openNextFile();
+  while (file) {
+    String path = String(file.name());
+
+    if (!path.startsWith("/")) {
+      path = dirPath + "/" + path;
+    }
+
+    bool isDir = file.isDirectory();
+    file.close();
+
+    if (isDir) {
+      deletedCount += deleteDirContents(path);
+      if (SD.rmdir(path)) {
+        deletedCount++;
+      }
+    } else {
+      if (SD.remove(path)) {
+        deletedCount++;
+      }
+    }
+
+    file = dir.openNextFile();
+  }
+
+  dir.close();
+  return deletedCount;
+}
+
+void handleSDClear() {
+  if (!sdReady) {
+    server.send(500, "text/plain", "SD_NOT_READY");
+    return;
+  }
+
+  if (videoRecording && videoFile) {
+    server.send(409, "text/plain", "VIDEO_RECORDING");
+    return;
+  }
+
+  if (!server.hasArg("target")) {
+    server.send(400, "text/plain", "MISSING_TARGET");
+    return;
+  }
+
+  String target = server.arg("target");
+  uint32_t deleted = 0;
+
+  if (target == "photos") {
+    deleted = deleteDirContents("/photos");
+    SD.mkdir("/photos");
+  } else if (target == "videos") {
+    deleted = deleteDirContents("/videos");
+    SD.mkdir("/videos");
+  } else {
+    server.send(400, "text/plain", "INVALID_TARGET");
+    return;
+  }
+
+  String json = "{";
+  json += "\"ok\":true,";
+  json += "\"target\":\"" + target + "\",";
+  json += "\"deleted\":" + String(deleted);
+  json += "}";
+
+  logPrintf("[SD] cleared %s, deleted=%lu",
+            target.c_str(),
+            (unsigned long)deleted);
+
+  server.send(200, "application/json", json);
+}
+
+
+// ====================== BLE 回调 =========================
+class MyServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer* pServer) {
+    logPrint("[BLE] Client connected");
+  }
+  void onDisconnect(BLEServer* pServer) {
+    logPrint("[BLE] Client disconnected");
+    BLEDevice::startAdvertising();
+  }
+};
+
+class CommandCallback : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* pCharacteristic) {
+    std::string cmd = pCharacteristic->getValue();
+    if (cmd.length() < 2) return;
+
+    logPrint(String("[BLE] Command Received: ") + cmd.c_str());
+
+    int act = atoi(cmd.substr(0, 2).c_str());
+    int speed = DEFAULT_SPEED;
+    int power = DEFAULT_POWER;
+
+    // ⚡️根据不同命令类型解析参数
+    if (cmd.length() > 2) {
+      int value = atoi(cmd.substr(2).c_str());
+      if (act == CMD_VIBRATION) {
+        power = constrain(value, 0, 255);
+      } else {
+        speed = constrain(value, 0, 255);
+      }
+    }
+
+    // 🚗 指令处理逻辑
+    switch (act) {
+      case CMD_FORWARD:
+        pendingMotorCmd = CMD_FORWARD;
+        pendingMotorSpeed = speed;
+        pCharacteristic->setValue("ACK:FORWARD");
+        break;
+      case CMD_BACKWARD:
+        pendingMotorCmd = CMD_BACKWARD;
+        pendingMotorSpeed = speed;
+        pCharacteristic->setValue("ACK:BACKWARD");
+        break;
+      case CMD_LEFT:
+        pendingMotorCmd = CMD_LEFT;
+        pendingMotorSpeed = speed;
+        pCharacteristic->setValue("ACK:LEFT");
+        break;
+      case CMD_RIGHT:
+        pendingMotorCmd = CMD_RIGHT;
+        pendingMotorSpeed = speed;
+        pCharacteristic->setValue("ACK:RIGHT");
+        break;
+      case CMD_STOP:
+        Motor_Car_Stop();
+        pCharacteristic->setValue("ACK:STOP");
+        break;
+      case CMD_VIBRATION:
+        vibrationEnabled = true;
+        DEFAULT_POWER = power;
+        Vibration_On(power);
+        logPrintf("[Vibration] On speed=%d", power);
+        pCharacteristic->setValue("ACK:VIBRATION");
+        break;
+      case CMD_VIBRATION_STOP:
+        vibrationEnabled = false;
+        Vibration_Off();
+        logPrint("[Vibration] Off");
+        pCharacteristic->setValue("ACK:VIBRATION_STOP");
+        break;
+      case CMD_ALL_STOP:
+        vibrationEnabled = false;
+        Motor_All_Stop();
+        logPrint("[MOTOR] ALL STOP");
+        pCharacteristic->setValue("ACK:ALL_STOP");
+        break;
+      case CMD_BATTERY: {
+        float voltage = readBatteryVoltage();
+        char buf[32];
+        snprintf(buf, sizeof(buf), "BATTERY:%.2fV", voltage);
+        pCharacteristic->setValue(buf);
+        break;
+      }
+      case CMD_SET_SPEED: {
+        DEFAULT_SPEED = speed;
+        preferences.begin("motor", false);
+        preferences.putInt("speed", DEFAULT_SPEED);
+        preferences.end();
+        logPrintf("[BLE] New DEFAULT_SPEED saved: %d", DEFAULT_SPEED);
+        pCharacteristic->setValue("ACK:SET_SPEED");
+        break;
+      }
+      case CMD_GET_SPEED: {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "DEFAULT_SPEED:%d", DEFAULT_SPEED);
+        pCharacteristic->setValue(buf);
+        break;
+      }
+      case CMD_SET_POWER: {
+        DEFAULT_POWER = constrain(atoi(cmd.substr(2).c_str()), -255, 255);
+        preferences.begin("motor", false);
+        preferences.putInt("power", DEFAULT_POWER);  // ✅ 保存到 NVS
+        preferences.end();
+        logPrintf("[BLE] New DEFAULT_POWER saved: %d", DEFAULT_POWER);
+        pCharacteristic->setValue("ACK:SET_POWER");
+        break;
+      }
+      case CMD_GET_POWER: {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "DEFAULT_POWER:%d", DEFAULT_POWER);
+        pCharacteristic->setValue(buf);
+        break;
+      }
+
+      default:
+        pCharacteristic->setValue("ERR:UNKNOWN_CMD");
+        break;
+    }
+
+    pCharacteristic->notify();
+  }
+};
+
+
+// ====================== 网页端控制接口 =========================
+void handleRoot() {
+  File file = SPIFFS.open("/index.html", "r");
+  if (!file) {
+    server.send(404, "text/plain", "index.html not found");
+    return;
+  }
+  server.streamFile(file, "text/html");
+  file.close();
+}
+
+
+void handleControl() {
+  if (!server.hasArg("cmd")) {
+    server.send(400, "text/plain", "Missing cmd");
+    return;
+  }
+
+  String cmd = server.arg("cmd");
+  int act = cmd.substring(0, 2).toInt();
+  int speed = DEFAULT_SPEED;
+  int power = DEFAULT_POWER;
+
+  // 解析参数
+  if (cmd.length() > 2) {
+    int value = cmd.substring(2).toInt();
+    if (act == CMD_VIBRATION) {
+      power = constrain(value, -255, 255);
+    } else {
+      speed = constrain(value, 0, 255);
+    }
+  }
+
+  // 根据命令执行动作
+  switch (act) {
+    case CMD_FORWARD:         pendingMotorCmd = CMD_FORWARD; pendingMotorSpeed = speed; break;
+    case CMD_BACKWARD:        pendingMotorCmd = CMD_BACKWARD; pendingMotorSpeed = speed; break;
+    case CMD_LEFT:            pendingMotorCmd = CMD_LEFT; pendingMotorSpeed = speed; break;
+    case CMD_RIGHT:           pendingMotorCmd = CMD_RIGHT; pendingMotorSpeed = speed; break;
+    case CMD_STOP:            pendingMotorCmd = CMD_STOP; break;
+    case CMD_VIBRATION:       Vibration_On(power); break;
+    case CMD_VIBRATION_STOP:  Vibration_Off(); break;
+    case CMD_ALL_STOP:        Motor_All_Stop(); break;
+    default: break;
+  }
+
+  // server.send(200, "text/plain", "CMD_EXECUTED: " + cmd);
+}
+
+
+void handleVoltage() {
+  float v = readBatteryVoltage();
+  float percent = (v - 3.3) / 0.9 * 100.0;
+  percent = constrain(percent, 0, 100);
+
+  char buf[64];
+  snprintf(buf, sizeof(buf), "BATTERY:%.2fV:%d%%", v, (int)percent);
+  server.send(200, "text/plain", buf);
+}
+
+void handleSpeed() {
+  if (!server.hasArg("value")) {
+    // 返回当前速度
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%d", DEFAULT_SPEED);
+    server.send(200, "text/plain", buf);
+    return;
+  }
+
+  // 设置速度
+  int newSpeed = server.arg("value").toInt();
+  newSpeed = constrain(newSpeed, 0, 255);
+  DEFAULT_SPEED = newSpeed;
+
+  preferences.begin("motor", false);
+  preferences.putInt("speed", DEFAULT_SPEED);
+  preferences.end();
+
+  char buf[64];
+  snprintf(buf, sizeof(buf), "Speed updated to %d", DEFAULT_SPEED);
+  logPrint(buf);
+  server.send(200, "text/plain", "Speed updated to " + String(DEFAULT_SPEED));
+}
+void handlePower() {
+  if (!server.hasArg("value")) {
+    // 返回当前默认振动力
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%d", DEFAULT_POWER);
+    server.send(200, "text/plain", buf);
+    return;
+  }
+
+  // 设置并保存新的振动强度
+  int newPower = server.arg("value").toInt();  // ✅ 支持负数
+  newPower = constrain(newPower, -255, 255);
+  DEFAULT_POWER = newPower;
+
+  preferences.begin("motor", false);
+  preferences.putInt("power", DEFAULT_POWER);
+  preferences.end();
+
+  char buf[64];
+  snprintf(buf, sizeof(buf), "Power updated to %d", DEFAULT_POWER);
+  logPrint(buf);
+  server.send(200, "text/plain", buf);
+}
+
+
+void handleLogs() {
+  String filtered = logBuffer;
+
+  // 网页日志过滤，不影响串口调试
+  filtered.replace("HTTP SERVER started\n", "");
+  filtered.replace("HTTP server started\n", "");
+  filtered.replace("[v14] SD/media task optimized: motor control prioritized\n", "");
+  filtered.replace("[v14] SD/media task optimized: motor control prioritized", "");
+  filtered.replace("[V14]SD/media", "");
+
+  server.send(200, "text/plain", filtered);
+}
+
+void handleCameraConfig() {
+  sensor_t* s = esp_camera_sensor_get();
+  bool updated = false;
+  preferences.begin("camera", false);
+  if (server.hasArg("rotate")) {
+    int val = server.arg("rotate").toInt();
+    s->set_vflip(s, val);
+    preferences.putBool("rotate", val != 0);
+    updated = true;
+  }
+
+  if (server.hasArg("mirror")) {
+    int val = server.arg("mirror").toInt();
+    s->set_hmirror(s, val);
+    preferences.putBool("mirror", val != 0);
+    updated = true;
+  }
+
+  if (server.hasArg("quality")) {
+    int q = constrain(server.arg("quality").toInt(), 0, 63);
+    s->set_quality(s, q);
+    preferences.putInt("quality", q);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "Quality updated to %d", q);
+    logPrint(buf);
+    updated = true;
+  }
+
+  const char* frameNames[] = {
+    "96x96", "QQVGA (160x120)", "QCIF (176x144)", "HQVGA (240x176)",
+    "240x240", "QVGA (320x240)", "CIF (400x296)", "HVGA (480x320)",
+    "VGA (640x480)", "SVGA (800x600)", "XGA (1024x768)", "HD (1280x720)",
+    "SXGA (1280x1024)", "UXGA (1600x1200)"
+  };
+
+  if (server.hasArg("framesize")) {
+    int fs = constrain(server.arg("framesize").toInt(), 0, 13);  // 最大支持到 UXGA
+    if (s->status.framesize != fs) {  // ✅ 仅当变化时才设置
+    s->set_framesize(s, (framesize_t)fs);
+    preferences.putInt("framesize", fs);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "Framesize set to %s", frameNames[fs]);
+    logPrint(buf);
+    }
+    updated = true;
+  }
+
+    preferences.end();
+
+  if (!updated) {
+    preferences.begin("camera", true);
+    bool rotate = preferences.getBool("rotate", 0);
+    bool mirror = preferences.getBool("mirror", 0);
+    int quality = preferences.getInt("quality", 10);
+    int framesize = preferences.getInt("framesize", 8);  // 默认 VGA
+
+    String json = "{\"rotate\":" + String(rotate ? 1 : 0) +
+                  ",\"mirror\":" + String(mirror ? 1 : 0) +
+                  ",\"quality\":" + String(quality) + 
+                  ",\"framesize\":" + String(framesize) +"}";
+    server.send(200, "application/json", json);
+    return;
+  }
+
+  server.send(200, "text/plain", "OK");
+}
+
+bool cameraInitialized = false;
+
+// 摄像头后台启动任务：相机初始化和 OV5640 AF 不再占用 WebServer 主循环。
+void cameraStartTask(void *parameter) {
+  logPrint("[Camera] async start task begin");
+
+  setCameraPower(true);
+  vTaskDelay(pdMS_TO_TICKS(150)); //150
+
+  bool ok = initCamera();
+
+  if (ok) {
+    // 基本摄像头已经可用，先开放视频流和状态查询。
+    cameraOn = true;
+    streamStopRequested = false;
+    logPrint("[Camera] basic camera init complete");
+
+    // AF 初始化继续在后台执行；即使这里耗时，电机/Web 指令仍然可响应。
+    OV5640_InitAutoFocus(true);
+
+    logPrint("[Camera] async start task complete");
+  } else {
+    cameraOn = false;
+    streamStopRequested = true;
+    setCameraPower(false);
+
+    ov5640AfReady = false;
+    ov5640AfTriedInit = false;
+    ov5640AfLastStatus = "摄像头初始化失败";
+    ov5640LastFwStatus = -2;
+
+    logPrint("[Camera] async start task failed");
+  }
+
+  cameraStarting = false;
+  cameraStartTaskHandle = NULL;
+  vTaskDelete(NULL);
+}
+
+
+void handleCameraPower() {
+  if (!server.hasArg("state")) {
+    server.send(400, "text/plain", "Missing state");
+    return;
+  }
+
+  String state = server.arg("state");
+  state.toLowerCase();
+
+  if (state == "on") {
+    cameraEnableRequest = true;
+
+    if (cameraOn) {
+      server.send(200, "text/plain", "on");
+      return;
+    }
+
+    if (cameraStarting) {
+      server.send(202, "text/plain", "starting");
+      return;
+    }
+
+    cameraStarting = true;
+    streamStopRequested = true;
+
+    BaseType_t taskOk = xTaskCreatePinnedToCore(
+      cameraStartTask,
+      "cameraStart",
+      8192,
+      NULL,
+      1,
+      &cameraStartTaskHandle,
+      0
+    );
+
+    if (taskOk != pdPASS) {
+      cameraStarting = false;
+      cameraStartTaskHandle = NULL;
+      logPrint("[Camera] failed to create async start task");
+      server.send(500, "text/plain", "Camera task create failed");
+      return;
+    }
+
+    // 立即返回，不等待 esp_camera_init / AF 初始化。
+    server.send(202, "text/plain", "starting");
+    return;
+  }
+
+  if (state == "off") {
+    cameraEnableRequest = false;
+
+    if (cameraStarting) {
+      // 初始化过程不强制中断，避免在 esp_camera_init 中途断电导致驱动状态损坏。
+      server.send(409, "text/plain", "CAMERA_STARTING");
+      return;
+    }
+
+    if (!cameraOn) {
+      server.send(200, "text/plain", "off");
+      return;
+    }
+
+    logPrint("[Camera] power off requested");
+
+    if (videoRecording) {
+      Video_StopRecording("camera off");
+    }
+
+    streamStopRequested = true;
+    cameraOn = false;
+
+    closeActiveStreamConnection();
+
+    bool streamExited = waitForStreamClientsToExit(1200);
+
+    if (!streamExited) {
+      logPrintf(
+        "[Camera] stream client did not exit, active=%d",
+        activeStreamClients
+      );
+
+      cameraOn = true;
+      streamStopRequested = false;
+
+      server.send(503, "text/plain", "STREAM_BUSY");
+      return;
+    }
+
+    esp_err_t err = esp_camera_deinit();
+
+    if (err != ESP_OK) {
+      logPrintf("[Camera] deinit failed: 0x%x", err);
+
+      cameraOn = true;
+      streamStopRequested = false;
+
+      server.send(500, "text/plain", "Camera deinit failed");
+      return;
+    }
+
+    setCameraPower(false);
+    delay(80);
+
+    ov5640AfReady = false;
+    ov5640AfTriedInit = false;
+    ov5640AfLastStatus = "摄像头未开启";
+    ov5640LastFwStatus = -2;
+
+    logPrint("[Camera] camera powered off");
+    server.send(200, "text/plain", "off");
+    return;
+  }
+
+  server.send(400, "text/plain", "Invalid state");
+}
+
+
+void handleCameraFocus() {
+  String cmd = "status";
+  if (server.hasArg("cmd")) {
+    cmd = server.arg("cmd");
+    cmd.toLowerCase();
+  }
+
+  bool ok = true;
+  String message = "OK";
+
+  if (cmd == "init") {
+    ok = OV5640_InitAutoFocus(true);
+    message = ok ? "AF_INIT_OK" : "AF_INIT_FAILED";
+  } else if (cmd == "auto") {
+    ok = OV5640_StartAutoFocus();
+    message = ok ? "AF_AUTO_OK" : "AF_AUTO_FAILED";
+  } else if (cmd == "once" || cmd == "single") {
+    ok = OV5640_StartSingleFocus();
+
+    if (ok) {
+      bool locked = OV5640_WaitAndLockAfterSingleFocus(1500);
+      ok = locked;
+      message = locked ? "AF_ONCE_LOCKED_OK" : "AF_ONCE_LOCK_FAILED";
+    } else {
+      message = "AF_ONCE_FAILED";
+    }
+  } else if (cmd == "stop" || cmd == "lock") {
+    ok = OV5640_StopFocus();
+    message = ok ? "AF_STOP_OK" : "AF_STOP_FAILED";
+  } else if (cmd != "status") {
+    ok = false;
+    message = "UNKNOWN_FOCUS_CMD";
+  }
+
+  int fw = -2;
+
+  if (cmd == "status") {
+    fw = OV5640_ReadFwStatus();
+  } else {
+    fw = ov5640LastFwStatus;
+  }
+
+  String json = "{";
+  json += "\"ok\":" + String(ok ? "true" : "false") + ",";
+  json += "\"camera_on\":" + String(cameraOn ? "true" : "false") + ",";
+  json += "\"library\":" + String(HAS_OV5640_AF_LIB ? "true" : "false") + ",";
+  json += "\"ready\":" + String(ov5640AfReady ? "true" : "false") + ",";
+  json += "\"tried_init\":" + String(ov5640AfTriedInit ? "true" : "false") + ",";
+  json += "\"fw_status\":" + String(fw) + ",";
+  json += "\"status\":\"" + ov5640AfLastStatus + "\",";
+  json += "\"message\":\"" + message + "\"";
+  json += "}";
+
+  server.send(ok ? 200 : 503, "application/json", json);
+}
+
+void handleCameraStatus() {
+  if (cameraStarting) {
+    server.send(200, "text/plain", "starting");
+  } else {
+    server.send(200, "text/plain", cameraOn ? "on" : "off");
+  }
+}
+
+
+
+// ====================== 异步媒体任务 =========================
+void mediaTask(void *parameter) {
+  while (true) {
+
+    // 录像独立运行在媒体任务中，避免 SD 写入阻塞 Web/BLE 电机控制
+    Video_UpdateRecording();
+
+    if (photoRequest) {
+      photoRequest = false;
+      if (sdReady && cameraOn && !videoRecording) {
+        sensor_t *photoSensor = esp_camera_sensor_get();
+        if (photoSensor) {
+          // 普通拍照：保持当前网页设置的分辨率和JPEG质量
+          // 不再强制切换UXGA，避免影响视频流和录像参数。
+
+        camera_fb_t *fb = esp_camera_fb_get();
+        if (fb) {
+          String path = makeFileName("/photos", "P", "jpg");
+          if (saveJpegFrameToFile(path, fb)) {
+            File check = SD.open(path, FILE_READ);
+            size_t realSize = check ? check.size() : fb->len;
+            if (check) check.close();
+            lastPhotoPath = path;
+            lastPhotoSize = realSize;
+            photoDoneEventPending = true;
+            logPrintf("[PHOTO] saved: %s, size=%u bytes",
+                      path.c_str(),
+                      (unsigned int)realSize);
+          } else {
+            logPrintf("[PHOTO] save failed: %s", path.c_str());
+          }
+          esp_camera_fb_return(fb);
+        }
+      }
+    }
+    }
+    if (videoStartRequest) {
+      videoStartRequest = false;
+      bool ok = Video_StartRecording(requestVideoFps, requestVideoSeconds);
+      if (!ok) {
+        logPrint("[VIDEO] start failed");
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
+
+
+void zipExportTask(void *parameter) {
+  while (true) {
+    if (zipExportRequest && !zipExporting) {
+      zipExportRequest = false;
+      zipExporting = true;
+      zipProgress = 5;
+
+      logPrint("[SD] background zip export started");
+
+      uint32_t fileCount = 0;
+      zipExportReady = false;
+
+      zipDoneFiles = 0;
+      zipTotalFiles = countDirFiles("/photos") + countDirFiles("/videos");
+
+      zipProgress = (zipTotalFiles > 0) ? 20 : 95;
+      if (buildMediaZip(zipExportPath, fileCount)) {
+        zipProgress = 95;
+        zipExportReady = true;
+        logPrintf("[SD] zip export finished, files=%lu",
+                  (unsigned long)fileCount);
+      } else {
+        logPrint("[SD] zip export failed");
+      }
+
+      zipProgress = zipExportReady ? 100 : 0;
+      zipExporting = false;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+}
+
+
+// ====================== Motor Task ======================
+// 电机控制独立任务，避免文件操作影响运动响应
+void motorTask(void *parameter) {
+  while (true) {
+    processMotorCommand();
+    vTaskDelay(pdMS_TO_TICKS(1));
+  }
+}
+
+
+// ====================== SD Writer Task ======================
+// 后台处理文件写入，避免Camera/Motor被SD阻塞
+void sdWriterTask(void *parameter) {
+
+  CameraFrameMsg msg;
+
+  while (true) {
+
+    if (cameraFrameQueue &&
+        xQueueReceive(cameraFrameQueue, &msg, portMAX_DELAY)) {
+
+      if (sdMutex)
+        xSemaphoreTake(sdMutex, portMAX_DELAY);
+
+      File f = SD.open(msg.path, FILE_WRITE);
+
+      if (f) {
+        f.write(msg.buffer, msg.length);
+        f.close();
+      }
+
+      if (sdMutex)
+        xSemaphoreGive(sdMutex);
+
+      if (msg.buffer) {
+        free(msg.buffer);
+      }
+    }
+  }
+}
+
+
+// ====================== Download Server ======================
+// 独立82端口用于大文件下载，避免影响80端口控制
+
+void handleDownloadSDFile() {
+  if (!sdReady) {
+    downloadServer.send(500, "text/plain", "SD_NOT_READY");
+    return;
+  }
+
+  if (!downloadServer.hasArg("path")) {
+    downloadServer.send(400, "text/plain", "Missing path");
+    return;
+  }
+
+  String path = downloadServer.arg("path");
+  if (!path.startsWith("/")) path = "/" + path;
+
+  // 防止刚结束录像时AVI仍处于写入状态
+  if (videoRecording && path.endsWith(".avi")) {
+    downloadServer.send(409, "text/plain", "VIDEO_RECORDING");
+    return;
+  }
+
+  File file = SD.open(path, FILE_READ);
+
+  if (!file || file.isDirectory()) {
+    downloadServer.send(404, "text/plain", "FILE_NOT_FOUND");
+    return;
+  }
+
+  String filename = path.substring(path.lastIndexOf('/') + 1);
+
+  String contentType = "application/octet-stream";
+
+  if (path.endsWith(".avi")) {
+    contentType = "video/x-msvideo";
+  } else if (path.endsWith(".jpg") || path.endsWith(".jpeg")) {
+    contentType = "image/jpeg";
+  } else if (path.endsWith(".zip")) {
+    contentType = "application/zip";
+  }
+
+
+  WiFiClient client = downloadServer.client();
+
+  uint32_t totalSize = file.size();
+
+  String header =
+      "HTTP/1.1 200 OK\r\n"
+      "Content-Type: " + contentType + "\r\n" +
+      "Content-Length: " + String(totalSize) + "\r\n" +
+      "Content-Disposition: attachment; filename=\"" + filename + "\"\r\n" +
+      "Accept-Ranges: bytes\r\n"
+      "Cache-Control: no-cache\r\n"
+      "Connection: close\r\n\r\n";
+
+  client.print(header);
+  client.flush();
+
+
+  uint8_t buffer[4096];
+
+  while (file.available()) {
+
+    size_t len = file.read(buffer, sizeof(buffer));
+
+    if (len > 0) {
+
+      size_t sent = 0;
+
+      while (sent < len) {
+
+        size_t n = client.write(buffer + sent, len - sent);
+
+        if (n == 0) {
+          delay(1);
+          continue;
+        }
+
+        sent += n;
+      }
+    }
+
+    delay(1);
+    yield();
+  }
+
+
+  file.close();
+
+  delay(10);
+
+  client.stop();
+}
+
+void initDownloadServer()
+{
+  downloadServer.on("/download/ping", HTTP_GET, [](){
+    downloadServer.send(200, "application/json",
+                        "{\"ok\":true,\"server\":\"download\"}");
+  });
+
+  downloadServer.on("/download/status", HTTP_GET, [](){
+    downloadServer.send(200, "application/json",
+                        "{\"ok\":true,\"server\":\"download\"}");
+  });
+
+  downloadServer.on("/download/file", HTTP_GET, handleDownloadSDFile);
+
+  downloadServer.begin();
+  logPrint("[HTTP] download server started on port 82 (media files)");
+}
+
+
+// ====================== WebSocket Motor Control ======================
+void webSocketEvent(uint8_t num,
+                    WStype_t type,
+                    uint8_t *payload,
+                    size_t length)
+{
+  if (type != WStype_TEXT) return;
+
+  // payload 不保证以 \0 结尾，按 length 构造字符串更安全
+  String cmd;
+  cmd.reserve(length + 1);
+  for (size_t i = 0; i < length; i++) cmd += (char)payload[i];
+  cmd.trim();
+  if (cmd.length() == 0) return;
+
+  // hide raw websocket command
+
+  // 兼容速度滑块：S150
+  if (cmd.startsWith("S")) {
+    int speed = constrain(cmd.substring(1).toInt(), 0, 255);
+    DEFAULT_SPEED = speed;
+    pendingMotorSpeed = speed;
+    logPrintf("[MOTOR SPEED] %d", speed);
+    return;
+  }
+
+  // 兼容振动滑块：V-100
+  if (cmd.startsWith("V")) {
+    int power = constrain(cmd.substring(1).toInt(), -255, 255);
+    DEFAULT_POWER = power;
+
+    // 振动关闭时仅更新强度，不启动电机
+    // 振动开启时实时更新输出
+    if (vibrationEnabled) {
+      Motor3_Run(power);
+      logPrintf("[Vibration] Update speed=%d", power);
+    }
+
+    return;
+  }
+
+  int act = cmd.substring(0, 2).toInt();
+  int speed = DEFAULT_SPEED;
+  int power = DEFAULT_POWER;
+
+  // 完全兼容原 /control 协议：11xxx/22xxx/12xxx/21xxx/13xxx 等
+  if (cmd.length() > 2) {
+    int value = cmd.substring(2).toInt();
+    if (act == CMD_VIBRATION) power = constrain(value, -255, 255);
+    else speed = constrain(value, 0, 255);
+  }
+
+  switch (act) {
+    case CMD_FORWARD:        pendingMotorSpeed = speed; pendingMotorCmd = CMD_FORWARD; logPrintf("[MOTOR] FORWARD speed=%d", speed); break;
+    case CMD_BACKWARD:       pendingMotorSpeed = speed; pendingMotorCmd = CMD_BACKWARD; logPrintf("[MOTOR] BACKWARD speed=%d", speed); break;
+    case CMD_LEFT:           pendingMotorSpeed = speed; pendingMotorCmd = CMD_LEFT; logPrintf("[MOTOR] LEFT speed=%d", speed); break;
+    case CMD_RIGHT:          pendingMotorSpeed = speed; pendingMotorCmd = CMD_RIGHT; logPrintf("[MOTOR] RIGHT speed=%d", speed); break;
+    case CMD_STOP:           pendingMotorCmd = CMD_STOP; logPrint("[MOTOR] STOP"); break;
+    case CMD_VIBRATION:      Vibration_On(power); logPrintf("[Vibration] On speed=%d", power); break;
+    case CMD_VIBRATION_STOP: Vibration_Off(); logPrint("[Vibration] Off"); break;
+    case CMD_ALL_STOP:       Motor_All_Stop(); logPrint("[MOTOR] ALL STOP"); break;
+    default:
+      logPrintf("[WS] unknown command: %s", cmd.c_str());
+      break;
+  }
+}
+
+
+// ====================== WebSocket 独立任务 ======================
+// 将实时控制从 loop() 中剥离，避免 ZIP/下载/HTTP 请求影响电机响应
+void webSocketTask(void *parameter) {
+  while (true) {
+    webSocket.loop();
+    vTaskDelay(pdMS_TO_TICKS(2));
+  }
+}
+
+
+
+// ====================== 摄像头自动待机管理 ======================
+// 上电默认不启动摄像头，降低充电/待机功耗。
+// 当有 WiFi 控制端连接时自动启动摄像头。
+// WiFi客户端断开后自动关闭摄像头。
+
+uint32_t lastCameraClientCheck = 0;
+
+void Camera_AutoShutdown()
+{
+  if (!cameraOn || cameraStarting) return;
+
+  if (WiFi.softAPgetStationNum() == 0)
+  {
+    if (millis() - lastCameraWifiSeenTime > CAMERA_IDLE_TIMEOUT_MS)
+    {
+      logPrint("[Camera] no WiFi client, auto shutdown");
+
+      if (videoRecording) {
+        Video_StopRecording("wifi disconnected");
+      }
+
+      streamStopRequested = true;
+      closeActiveStreamConnection();
+
+      if (waitForStreamClientsToExit(1200))
+      {
+        esp_err_t err = esp_camera_deinit();
+
+        if (err == ESP_OK)
+        {
+          setCameraPower(false);
+
+          cameraOn = false;
+          cameraInitialized = false;
+
+          ov5640AfReady = false;
+          ov5640AfTriedInit = false;
+          ov5640AfLastStatus = "摄像头未开启";
+
+          logPrint("[Camera] auto shutdown complete");
+        }
+      }
+    }
+  }
+}
+
+void cameraIdleTask(void *parameter)
+{
+  while(true)
+  {
+    Camera_AutoShutdown();
+    vTaskDelay(pdMS_TO_TICKS(2000));
+  }
+}
+
+
+void checkCameraAutoStart()
+{
+  if (millis() - lastCameraClientCheck < 1000) return;
+  lastCameraClientCheck = millis();
+
+  // 已经开启或正在启动，不处理
+  if (cameraOn || cameraStarting) return;
+
+  // 有设备连接 QRobot WiFi 且用户没有关闭摄像头时自动启动
+  if (WiFi.softAPgetStationNum() > 0 && cameraEnableRequest) {
+
+    lastCameraWifiSeenTime = millis();
+
+    logPrint("[Camera] WiFi client detected, auto start");
+
+    cameraStarting = true;
+    streamStopRequested = true;
+
+    BaseType_t taskOk = xTaskCreatePinnedToCore(
+      cameraStartTask,
+      "cameraStart",
+      8192,
+      NULL,
+      1,
+      &cameraStartTaskHandle,
+      0
+    );
+
+    if (taskOk != pdPASS) {
+      cameraStarting = false;
+      logPrint("[Camera] auto start task failed");
+    }
+  }
+}
+
+// ====================== setup =========================
+void setup() {
+  Serial.begin(115200);
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(ap_ssid, ap_password);
+  earlyLogPrint("<<<PROGRAM STARTED>>>"); 
+  earlyLogPrint(String("热点名称：") + ap_ssid);
+  earlyLogPrint(String("IP 地址：") + WiFi.softAPIP().toString());
+  
+  cameraFrameMutex = xSemaphoreCreateMutex();
+  jpegMutex = xSemaphoreCreateMutex();
+  // 加载默认速度
+  preferences.begin("motor", false);
+  DEFAULT_SPEED = preferences.getInt("speed", 150);
+  DEFAULT_POWER = preferences.getInt("power", 255);
+  preferences.end();
+  Video_LoadConfig();
+  char buf[64];
+  snprintf(buf, sizeof(buf), "DEFAULT_SPEED=%d, DEFAULT_POWER=%d", DEFAULT_SPEED, DEFAULT_POWER);
+  earlyLogPrint(buf);
+
+  // 初始化电机PWM
+  // 电机 PWM 使用 LEDC 4~7，避免与摄像头 XCLK 的 LEDC channel 0 / timer 0 冲突。
+  ledcSetup(MOTOR1_LEDC_CH, 1000, 8);
+  ledcAttachPin(MOTOR1_PWM, MOTOR1_LEDC_CH);
+  ledcSetup(MOTOR2_LEDC_CH, 1000, 8);
+  ledcAttachPin(MOTOR2_PWM, MOTOR2_LEDC_CH);
+  ledcSetup(MOTOR3_IN1_LEDC_CH, 1000, 8);
+  ledcAttachPin(MOTOR3_IN1, MOTOR3_IN1_LEDC_CH);
+  ledcSetup(MOTOR3_IN2_LEDC_CH, 1000, 8);
+  ledcAttachPin(MOTOR3_IN2, MOTOR3_IN2_LEDC_CH);
+  pinMode(MOTOR1_DIR, OUTPUT);
+  pinMode(MOTOR2_DIR, OUTPUT);
+
+  Motor_All_Stop();
+
+  // BLE 初始化 + 注册服务与回调
+  BLEDevice::init("XIAO_MOTOR");
+  BLEServer* pServer = BLEDevice::createServer();
+  pServer->setCallbacks(new MyServerCallbacks());
+  BLEService* pService = pServer->createService(SERVICE_UUID);
+  pCharacteristic = pService->createCharacteristic(
+    CHARACTERISTIC_UUID,
+    BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pCharacteristic->setCallbacks(new CommandCallback());
+  pService->start();
+  BLEDevice::getAdvertising()->start();
+  earlyLogPrint("[BLE] Service started");
+
+  // 初始化 SPIFFS
+  if (!SPIFFS.begin()) {
+    earlyLogPrint("SPIFFS mount failed");
+    return;
+  }
+
+  // 初始化 MicroSD。失败不影响电机、摄像头和网页基础控制。
+  initSDCard();
+
+  // 初始化 XIAO ESP32-S3 Sense 板载 PDM 麦克风。
+  // 若失败，录像仍可继续，但 AVI 仅包含视频。
+  initAudioMic();
+
+  xTaskCreatePinnedToCore(motorTask, "motorTask", 4096, NULL, 5, &motorTaskHandle, 1);
+
+  xTaskCreatePinnedToCore(sdWriterTask, "sdWriterTask", 8192, NULL, 0, &sdTaskHandle, 0);
+
+  xTaskCreatePinnedToCore(mediaTask, "mediaTask", 8192, NULL, 0, &mediaTaskHandle, 0);
+  xTaskCreatePinnedToCore(zipExportTask, "zipTask", 8192, NULL, 0, NULL, 0);
+
+  // 注册 Web 路由
+  server.on("/", handleRoot);
+  server.on("/control", handleControl);
+  server.on("/speed", handleSpeed);
+  server.on("/voltage", handleVoltage);
+  server.on("/logs", handleLogs);
+  server.on("/camera/config", HTTP_GET, handleCameraConfig);
+  server.on("/power", handlePower);
+  server.on("/camera/power", HTTP_GET, handleCameraPower);
+  server.on("/camera/status", HTTP_GET, handleCameraStatus);
+  server.on("/camera/focus", HTTP_GET, handleCameraFocus);
+
+  // MicroSD / 拍照 / 录像
+  server.on("/sd/status", HTTP_GET, handleSDStatus);
+  server.on("/sd/list", HTTP_GET, handleSDList);
+  server.on("/sd/file", HTTP_GET, handleSDFile);
+  server.on("/sd/export", HTTP_GET, handleSDExport);
+  server.on("/sd/export/status", HTTP_GET, [](){
+    String json="{";
+    json += "\"generating\":" + String(zipExporting ? "true":"false") + ",";
+    json += "\"ready\":" + String(zipExportReady ? "true":"false") + ",";
+    json += "\"progress\":" + String(zipProgress);
+    json += "}";
+    server.send(200,"application/json",json);
+  });
+  server.on("/sd/clear", HTTP_POST, handleSDClear);
+  server.on("/photo", HTTP_GET, handlePhotoCapture);
+  server.on("/photo/status", HTTP_GET, handlePhotoStatus);
+  server.on("/video/config", HTTP_GET, handleVideoConfig);
+  server.on("/video/start", HTTP_GET, handleVideoStart);
+  server.on("/video/stop", HTTP_GET, handleVideoStop);
+  server.on("/video/status", HTTP_GET, handleVideoStatus);
+
+  server.on("/logs/clear", HTTP_GET, [](){
+
+  logBuffer = "";
+
+  server.send(
+    200,
+    "text/plain",
+    "OK" );});
+
+  server.serveStatic("/", SPIFFS, "/"); // 这个放在最后，用于加载静态文件，否则会与前面这几个动态指令冲突
+  server.begin();
+
+  webSocket.begin();
+  webSocket.onEvent(webSocketEvent);
+
+  // 启动阶段日志在 WebSocket 建立后一次性进入网页日志区
+  logReadyForWeb = true;
+  if (earlyLog.length() > 0) {
+    logBuffer += earlyLog;
+    earlyLog = "";
+  }
+
+  xTaskCreatePinnedToCore(
+    webSocketTask,
+    "webSocketTask",
+    4096,
+    NULL,
+    5,
+    &webSocketTaskHandle,
+    1
+  );
+
+  logPrint("[WS] motor websocket started on port 83");
+  initDownloadServer();
+  earlyLogPrint("HTTP server started");
+  earlyLogPrint("[v14] SD/media task optimized: motor control prioritized");
+
+
+  // 上电默认关闭摄像头。
+  // 充电或运输状态下无需启动 OV5640，降低功耗和发热。
+  cameraOn = false;
+  cameraInitialized = false;
+  streamStopRequested = true;
+  cameraEnableRequest = true; // 每次上电默认允许WiFi连接自动开启摄像头
+  setCameraPower(false);
+
+  earlyLogPrint("[Camera] standby mode, waiting for WiFi client");
+
+  xTaskCreatePinnedToCore(
+    cameraIdleTask,
+    "cameraIdleTask",
+    4096,
+    NULL,
+    1,
+    &cameraIdleTaskHandle,
+    0
+  );
+
+}
+
+void loop() {
+
+  checkCameraAutoStart();
+
+  server.handleClient();
+
+  downloadServer.handleClient();
+
+  delay(2);
+  // WebSocket 已由独立任务处理
+// 电机由独立MotorTask处理
+}

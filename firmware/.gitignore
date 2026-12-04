@@ -1,0 +1,7 @@
+/.pio/
+/include/qrobot_wifi_config.h
+/src/main.cpp
+/data/index.html
+/data/app.html
+__pycache__/
+*.pyc

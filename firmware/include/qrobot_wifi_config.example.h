@@ -1,0 +1,4 @@
+#pragma once
+
+#define QROBOT_AP_SSID "QRobot"
+#define QROBOT_AP_PASSWORD "CHOOSE_A_UNIQUE_PASSWORD"

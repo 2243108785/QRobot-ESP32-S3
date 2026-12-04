@@ -1,0 +1,1275 @@
+[
+  {
+    "target": "cpp_text",
+    "old": "const uint16_t SERVO_MIN_US = 800;\nconst uint16_t SERVO_MAX_US = 2000;\nconst uint16_t SERVO_PWM_FREQ = 333;\nconst float SERVO_TRAVEL_MM = 9.0f;",
+    "new": "const uint16_t SERVO_MIN_US = 800;\n// 行程上限按实测收敛：脉宽超过约 1920us 后这颗直线舵机不再动作（到位/堵转），\n// 原设定 2000us 会让滑条 94%~100% 这一段\"看着在调、实际不动\"。\n// 现在 100% 正好对应\"舵机真正能走到的最远端\"（1915us）。\n// 微调：若你的舵机还能再往前，把该值每次 +5 试；若 100% 仍不动，则每次 -5。\nconst uint16_t SERVO_MAX_US = 1915;\nconst uint16_t SERVO_PWM_FREQ = 333;\n// 与 SERVO_MAX_US 同步缩放，保证 mm<->us 换算斜率不变（仍为 133.3us/mm），\n// 因此 NVS 中已保存的 servo_mm 在升级后对应的物理位置不变。\nconst float SERVO_TRAVEL_MM = 8.36f;",
+    "tag": "舵机行程上限收敛到实测值",
+    "line": 529,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  // OV5640 AF 固件寄存器：0x03 触发一次对焦。\n  s->set_reg(s, 0x3022, 0xff, 0x06);\n  delay(80);\n  int ret = s->set_reg(s, 0x3022, 0xff, 0x03);",
+    "new": "  // 先清掉 AF 固件里可能残留的命令应答 ACK(0x3023)：\n  // 单次对焦 / 停止对焦之后 ACK 会保持非 0，后续命令会被\"等 ACK 归零\"的逻辑卡到超时。\n  s->set_reg(s, 0x3023, 0xff, 0x01);\n  delay(20);\n\n  // OV5640 AF 固件寄存器：0x3022 写 0x06 = 暂停并保持，写 0x03 = 触发一次对焦。\n  s->set_reg(s, 0x3022, 0xff, 0x06);\n  delay(80);\n  int ret = s->set_reg(s, 0x3022, 0xff, 0x03);",
+    "tag": "单次对焦前清 ACK",
+    "line": 554,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "bool OV5640_WaitAndLockAfterSingleFocus(uint32_t timeoutMs = 1500) {",
+    "new": "bool OV5640_WaitAndLockAfterSingleFocus(uint32_t timeoutMs = 4000) {",
+    "tag": "单次对焦等待时间 1500→4000ms",
+    "line": 571,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  uint32_t startMs = millis();\n\n  while (millis() - startMs < timeoutMs) {\n    int fw = OV5640_ReadFwStatus();\n\n    // 已经对焦完成\n    if (fw == FW_STATUS_S_FOCUSED) {\n      break;\n    }\n\n    // 如果仍在对焦，继续等\n    delay(50);\n  }\n#else\n  delay(800);\n#endif\n\nbool locked = OV5640_StopFocus();\n\n  if (locked) {\n    ov5640AfLastStatus = \"单次对焦完成并锁定\";\n    logPrint(\"[OV5640_AF] single focus done and locked\");\n  } else {\n    ov5640AfLastStatus = \"单次对焦后锁定失败\";\n    logPrint(\"[OV5640_AF] single focus done but lock failed\");\n  }\n\n  return locked;",
+    "new": "  uint32_t startMs = millis();\n  bool focused = false;\n\n  while (millis() - startMs < timeoutMs) {\n    int fw = OV5640_ReadFwStatus();\n\n    // AF 固件报告\"已对焦\"\n    if (fw == FW_STATUS_S_FOCUSED) {\n      focused = true;\n      break;\n    }\n\n    // 仍在对焦中，继续等\n    delay(50);\n  }\n#else\n  delay(800);\n  bool focused = true;\n#endif\n\n  // 只有\"确实对上了\"并且\"成功暂停锁定\"才算成功，\n  // 避免以前那种\"没对上也算成功\"的假阳性。\n  bool stopped = OV5640_StopFocus();\n  bool locked = stopped && focused;\n\n  if (locked) {\n    ov5640AfLastStatus = \"单次对焦完成并锁定\";\n    logPrint(\"[OV5640_AF] single focus done and locked\");\n  } else if (stopped) {\n    ov5640AfLastStatus = \"单次对焦超时未锁定（画面可能仍偏糊，可再点一次）\";\n    logPrint(\"[OV5640_AF] single focus timeout, not locked\");\n  } else {\n    ov5640AfLastStatus = \"单次对焦后锁定失败\";\n    logPrint(\"[OV5640_AF] single focus done but lock failed\");\n  }\n\n  return locked;",
+    "tag": "单次对焦结果判定",
+    "line": 577,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  int ret = ov5640.autoFocusMode();\n  ov5640AfLastStatus = (ret == 0) ? \"自动对焦\" : \"自动对焦失败\";\n  if (ret == 0) {\n    logPrint(\"[OV5640_AF] auto focus enabled\");\n  } else {\n    logPrintf(\"[OV5640_AF] auto focus failed: %d\", ret);\n  }\n  return ret == 0;",
+    "new": "  sensor_t *s = esp_camera_sensor_get();\n  if (!s) {\n    ov5640AfLastStatus = \"传感器未就绪\";\n    return false;\n  }\n\n  // 关键修复：单次对焦 / 停止对焦之后，AF 固件的 ACK(0x3023) 会留在非 0 状态，\n  // 而库函数 autoFocusMode() 的第一步就是\"等 ACK 归零\"，会被这个残留值卡到超时（返回 2）。\n  // 这里先清 ACK，再启动连续对焦。\n  s->set_reg(s, 0x3023, 0xff, 0x01);\n  delay(30);\n\n  int ret = ov5640.autoFocusMode();\n\n  // 兜底：库函数仍失败时，直接按 AF 固件协议下发连续对焦命令 0x04。\n  if (ret != 0) {\n    logPrintf(\"[OV5640_AF] autoFocusMode ret=%d, fallback direct 0x04\", ret);\n    s->set_reg(s, 0x3023, 0xff, 0x01);\n    delay(20);\n    int rc = s->set_reg(s, 0x3022, 0xff, 0x04);   // AF_CONTINUE_AUTO_FOCUS\n    delay(60);\n    if (rc == 0) {\n      ret = 0;\n    }\n  }\n\n  ov5640AfLastStatus = (ret == 0) ? \"自动对焦\" : \"自动对焦失败\";\n  if (ret == 0) {\n    logPrint(\"[OV5640_AF] auto focus enabled\");\n  } else {\n    logPrintf(\"[OV5640_AF] auto focus failed: %d\", ret);\n  }\n  return ret == 0;",
+    "tag": "自动对焦前清 ACK + 兜底直发 0x04",
+    "line": 646,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  // OV5640 AF 固件寄存器：0x06 停止并保持当前焦点。\n  int ret = s->set_reg(s, 0x3022, 0xff, 0x06);\n  ov5640AfLastStatus = (ret == 0) ? \"已锁定\" : \"锁定失败\";",
+    "new": "  // OV5640 AF 固件寄存器：0x3022 写 0x06 停止并保持当前焦点。\n  int ret = s->set_reg(s, 0x3022, 0xff, 0x06);\n  delay(30);\n\n  // 清掉本次命令留下的 ACK，避免下一次（单次/连续）对焦命令被卡住。\n  s->set_reg(s, 0x3023, 0xff, 0x01);\n\n  ov5640AfLastStatus = (ret == 0) ? \"已锁定\" : \"锁定失败\";",
+    "tag": "停止对焦后清 ACK",
+    "line": 691,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "const uint8_t AUDIO_GAIN_SHIFT = 0;  // 0=不放大，1=约 2 倍，2=约 4 倍，过大可能削波",
+    "new": "// ====================== 音频 AGC / 噪声门 ======================\n// 默认值如下；运行时可用 /audio 接口在线调整，并保存到 NVS（断电记忆）。\n//   /audio                     查看当前参数\n//   /audio?maxgain=8           最大自动增益（1~64，原 16 安静时底噪被放大太狠，默认 8）\n//   /audio?threshold=1800      噪声门阈值（未放大的原始 ADC 值；实测安静室内峰值约 1700）\n//                              → 说话被切就调低（1500），底噪仍明显就调高（2200）\n//   /audio?hold=400            噪声门保持时间 ms，防止换气/尾音被切碎\n//   /audio?gate=0 / agc=0      关闭噪声门 / 关闭 AGC\n// 注：噪声门默认关闭（实测安静环境阈值 1800 会把人声一起压掉，\n//     需要时用 /audio?gate=1&threshold=1500 现场调，参数会存 NVS）。\n#define AUDIO_AGC_ENABLE_DEFAULT 1\n#define AUDIO_AGC_TARGET_PEAK 12000\n#define AUDIO_AGC_MAX_GAIN_DEFAULT 8\n#define AUDIO_NOISE_GATE_ENABLE_DEFAULT 0\n#define AUDIO_NOISE_GATE_THRESHOLD_DEFAULT 1800\n#define AUDIO_NOISE_GATE_HOLD_MS_DEFAULT 400\n\nbool audioAgcEnabled = (AUDIO_AGC_ENABLE_DEFAULT != 0);\nbool audioNoiseGateEnabled = (AUDIO_NOISE_GATE_ENABLE_DEFAULT != 0);\nint32_t audioAgcMaxGain = AUDIO_AGC_MAX_GAIN_DEFAULT;\nint32_t audioNoiseGateThreshold = AUDIO_NOISE_GATE_THRESHOLD_DEFAULT;\nint32_t audioNoiseGateHoldMs = AUDIO_NOISE_GATE_HOLD_MS_DEFAULT;\n\nvoid Audio_LoadConfig() {\n  preferences.begin(\"audio\", true);\n  audioAgcEnabled = preferences.getBool(\"agc\", AUDIO_AGC_ENABLE_DEFAULT != 0);\n  audioNoiseGateEnabled = preferences.getBool(\"gate\", AUDIO_NOISE_GATE_ENABLE_DEFAULT != 0);\n  audioAgcMaxGain = preferences.getInt(\"maxgain\", AUDIO_AGC_MAX_GAIN_DEFAULT);\n  audioNoiseGateThreshold = preferences.getInt(\"threshold\", AUDIO_NOISE_GATE_THRESHOLD_DEFAULT);\n  audioNoiseGateHoldMs = preferences.getInt(\"hold\", AUDIO_NOISE_GATE_HOLD_MS_DEFAULT);\n  preferences.end();\n\n  audioAgcMaxGain = constrain(audioAgcMaxGain, 1, 64);\n  audioNoiseGateThreshold = constrain(audioNoiseGateThreshold, 50, 20000);\n  audioNoiseGateHoldMs = constrain(audioNoiseGateHoldMs, 0, 5000);\n}\n\nvoid Audio_SaveConfig() {\n  preferences.begin(\"audio\", false);\n  preferences.putBool(\"agc\", audioAgcEnabled);\n  preferences.putBool(\"gate\", audioNoiseGateEnabled);\n  preferences.putInt(\"maxgain\", audioAgcMaxGain);\n  preferences.putInt(\"threshold\", audioNoiseGateThreshold);\n  preferences.putInt(\"hold\", audioNoiseGateHoldMs);\n  preferences.end();\n}\n\nconst uint8_t AUDIO_GAIN_SHIFT = 0;  // AGC 关闭时的固定增益：0=不放大，1=约 2 倍，2=约 4 倍",
+    "tag": "AGC 常量",
+    "line": 714,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "void applyAudioGain(int16_t *samples, size_t sampleCount) {\n  if (AUDIO_GAIN_SHIFT == 0) return;\n\n  for (size_t i = 0; i < sampleCount; i++) {\n    int32_t v = ((int32_t)samples[i]) << AUDIO_GAIN_SHIFT;\n    if (v > 32767) v = 32767;\n    if (v < -32768) v = -32768;\n    samples[i] = (int16_t)v;\n  }",
+    "new": "void applyAudioGain(int16_t *samples, size_t sampleCount) {\n  if (!samples || sampleCount == 0) return;\n\n  // AGC 关闭时退回固定左移增益\n  if (!audioAgcEnabled) {\n    if (AUDIO_GAIN_SHIFT == 0) return;\n\n    for (size_t i = 0; i < sampleCount; i++) {\n      int32_t v = ((int32_t)samples[i]) << AUDIO_GAIN_SHIFT;\n      if (v > 32767) v = 32767;\n      if (v < -32768) v = -32768;\n      samples[i] = (int16_t)v;\n    }\n    return;\n  }\n\n  // 1) 去除直流偏置（PDM 麦克风实测有约 1200 的直流分量）\n  int64_t sum = 0;\n  for (size_t i = 0; i < sampleCount; i++) {\n    sum += samples[i];\n  }\n  int32_t dc = (int32_t)(sum / (int64_t)sampleCount);\n\n  // 2) 统计本块峰值\n  int32_t peak = 0;\n  for (size_t i = 0; i < sampleCount; i++) {\n    int32_t v = (int32_t)samples[i] - dc;\n    if (v < 0) v = -v;\n    if (v > peak) peak = v;\n  }\n\n  // 3) 噪声门（默认关闭；/audio?gate=1 打开）：峰值低于阈值判为环境底噪，整块压到 0。\n  //    带保持时间，避免把正常说话的换气和尾音切碎。\n  static uint32_t gateHoldUntilMs = 0;\n\n  if (audioNoiseGateEnabled) {\n    uint32_t nowMs = millis();\n\n    if (peak >= audioNoiseGateThreshold) {\n      gateHoldUntilMs = nowMs + (uint32_t)audioNoiseGateHoldMs;\n    }\n\n    if (nowMs >= gateHoldUntilMs) {\n      for (size_t i = 0; i < sampleCount; i++) {\n        samples[i] = 0;\n      }\n      return;\n    }\n  }\n\n  // 4) 自动增益：目标峰值 AUDIO_AGC_TARGET_PEAK，限制在 1~audioAgcMaxGain 倍\n  int32_t gain = 1;\n  if (peak > 0) {\n    gain = AUDIO_AGC_TARGET_PEAK / peak;\n    if (gain < 1) gain = 1;\n    if (gain > audioAgcMaxGain) gain = audioAgcMaxGain;\n  }\n\n  // 5) 放大 + 16bit 限幅（防爆音）\n  for (size_t i = 0; i < sampleCount; i++) {\n    int32_t v = ((int32_t)samples[i] - dc) * gain;\n    if (v > 32767) v = 32767;\n    if (v < -32768) v = -32768;\n    samples[i] = (int16_t)v;\n  }",
+    "tag": "applyAudioGain 改为 AGC + 可切换噪声门",
+    "line": 767,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "// ====================== setup =========================",
+    "new": "// ====================== 音频参数接口 ======================\n// 用法：/audio 查看；/audio?maxgain=8&gate=0&threshold=1800&hold=400 调整（自动存 NVS）\nvoid handleAudioConfig() {\n  if (server.hasArg(\"agc\")) {\n    audioAgcEnabled = (server.arg(\"agc\").toInt() != 0);\n  }\n  if (server.hasArg(\"gate\")) {\n    audioNoiseGateEnabled = (server.arg(\"gate\").toInt() != 0);\n  }\n  if (server.hasArg(\"maxgain\")) {\n    audioAgcMaxGain = constrain(server.arg(\"maxgain\").toInt(), 1, 64);\n  }\n  if (server.hasArg(\"threshold\")) {\n    audioNoiseGateThreshold = constrain(server.arg(\"threshold\").toInt(), 50, 20000);\n  }\n  if (server.hasArg(\"hold\")) {\n    audioNoiseGateHoldMs = constrain(server.arg(\"hold\").toInt(), 0, 5000);\n  }\n\n  bool changed = server.hasArg(\"agc\") || server.hasArg(\"gate\") || server.hasArg(\"maxgain\") ||\n                 server.hasArg(\"threshold\") || server.hasArg(\"hold\");\n\n  if (changed) {\n    Audio_SaveConfig();\n    logPrintf(\"[AUDIO] agc=%d maxgain=%ld gate=%d threshold=%ld hold=%ld\",\n              audioAgcEnabled ? 1 : 0,\n              (long)audioAgcMaxGain,\n              audioNoiseGateEnabled ? 1 : 0,\n              (long)audioNoiseGateThreshold,\n              (long)audioNoiseGateHoldMs);\n  }\n\n  String json = \"{\";\n  json += \"\\\"agc\\\":\" + String(audioAgcEnabled ? \"true\" : \"false\") + \",\";\n  json += \"\\\"maxgain\\\":\" + String((long)audioAgcMaxGain) + \",\";\n  json += \"\\\"target_peak\\\":\" + String(AUDIO_AGC_TARGET_PEAK) + \",\";\n  json += \"\\\"gate\\\":\" + String(audioNoiseGateEnabled ? \"true\" : \"false\") + \",\";\n  json += \"\\\"threshold\\\":\" + String((long)audioNoiseGateThreshold) + \",\";\n  json += \"\\\"hold_ms\\\":\" + String((long)audioNoiseGateHoldMs);\n  json += \"}\";\n\n  server.send(200, \"application/json\", json);\n}\n\n// ====================== setup =========================",
+    "tag": "/audio 接口",
+    "line": 848,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  // 初始化 XIAO ESP32-S3 Sense 板载 PDM 麦克风。\n  // 若失败，录像仍可继续，但 AVI 仅包含视频。\n  initAudioMic();",
+    "new": "  // 初始化 XIAO ESP32-S3 Sense 板载 PDM 麦克风。\n  // 若失败，录像仍可继续，但 AVI 仅包含视频。\n  initAudioMic();\n\n  // 载入音频 AGC / 噪声门参数（NVS 记忆，可随时用 /audio 在线调整）\n  Audio_LoadConfig();",
+    "tag": "setup 载入音频参数",
+    "line": 898,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  server.on(\"/video/status\", HTTP_GET, handleVideoStatus);",
+    "new": "  server.on(\"/video/status\", HTTP_GET, handleVideoStatus);\n\n  // 音频 AGC / 噪声门在线调整（/audio）\n  server.on(\"/audio\", HTTP_GET, handleAudioConfig);",
+    "tag": "setup 注册 /audio 路由",
+    "line": 911,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "const float SERVO_TRAVEL_MM = 8.36f;",
+    "new": "const float SERVO_TRAVEL_MM = 8.36f;\n\n// ====================== 输出保护参数（软启动 / 舵机软限位）======================\n// 参数可用 /protect 在线调整并存入 NVS：\n//   /protect                                查看\n//   /protect?motor=0                        关闭电机软启动（默认开）\n//   /protect?ramp_step=20&ramp_ms=10        斜坡步长 / 步间隔（0→255 约 130ms）\n//   /protect?servo_margin=2                 舵机两端软限位（%行程，默认 0 = 不限制，用满全行程）\n// 注：错峰启动已按需求整体移除 —— 两个驱动电机永远同时启动，不会出现单边先转导致跑偏。\n#define MOTOR_SOFTSTART_DEFAULT 1\n#define MOTOR_RAMP_STEP_DEFAULT 20\n#define MOTOR_RAMP_MS_DEFAULT 10\n// 默认 0：底部位置是机构必须到达的位置，不做软限位。需要时可用 /protect?servo_margin=N 打开。\n#define SERVO_MARGIN_PERCENT_DEFAULT 0.0f\n\nbool     motorSoftStartEnabled = (MOTOR_SOFTSTART_DEFAULT != 0);\nint      motorRampStep = MOTOR_RAMP_STEP_DEFAULT;\nuint32_t motorRampIntervalMs = MOTOR_RAMP_MS_DEFAULT;\nfloat    servoSafeMarginPercent = SERVO_MARGIN_PERCENT_DEFAULT;\n\nfloat ServoSafeMinMM() {\n  return SERVO_TRAVEL_MM * servoSafeMarginPercent / 100.0f;\n}\n\nfloat ServoSafeMaxMM() {\n  return SERVO_TRAVEL_MM * (1.0f - servoSafeMarginPercent / 100.0f);\n}\n\nvoid Protection_LoadConfig() {\n  preferences.begin(\"protect\", true);\n  motorSoftStartEnabled = preferences.getBool(\"softstart\", MOTOR_SOFTSTART_DEFAULT != 0);\n  int step = preferences.getInt(\"step\", MOTOR_RAMP_STEP_DEFAULT);\n  int rampMs = preferences.getInt(\"rampms\", MOTOR_RAMP_MS_DEFAULT);\n  servoSafeMarginPercent = preferences.getFloat(\"margin\", SERVO_MARGIN_PERCENT_DEFAULT);\n  preferences.end();\n\n  motorRampStep = constrain(step, 1, 255);\n  motorRampIntervalMs = (uint32_t)constrain(rampMs, 1, 200);\n  servoSafeMarginPercent = constrain(servoSafeMarginPercent, 0.0f, 20.0f);\n\n  Serial.printf(\"[PROTECT] softstart=%d step=%d ramp_ms=%lu servo_margin=%.1f%%\\n\",\n                motorSoftStartEnabled ? 1 : 0, motorRampStep,\n                (unsigned long)motorRampIntervalMs,\n                servoSafeMarginPercent);\n}\n\nvoid Protection_SaveConfig() {\n  preferences.begin(\"protect\", false);\n  preferences.putBool(\"softstart\", motorSoftStartEnabled);\n  preferences.putInt(\"step\", motorRampStep);\n  preferences.putInt(\"rampms\", (int)motorRampIntervalMs);\n  preferences.putFloat(\"margin\", servoSafeMarginPercent);\n  preferences.end();\n}",
+    "tag": "输出保护参数",
+    "line": 927,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "void Servo_ApplyMM(float mm, bool verbose) {\n  mm = constrain(mm, 0.0f, SERVO_TRAVEL_MM);",
+    "new": "void Servo_ApplyMM(float mm, bool verbose) {\n  // 两端各留 servoSafeMarginPercent 的软限位，避免长时间顶在机械限位上堵转\n  mm = constrain(mm, ServoSafeMinMM(), ServoSafeMaxMM());",
+    "tag": "舵机软限位",
+    "line": 986,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "void Motor1_Run(int speed) {\n  speed = constrain(speed, -255, 255);\n  uint16_t pwm = speedToPwm12(speed);\n\n  if (speed > 0) {\n    pcaDigitalWrite(PCA_CH_M1_AIN1, HIGH);\n    pcaDigitalWrite(PCA_CH_M1_AIN2, LOW);\n    pcaSetDuty(PCA_CH_M1_PWM, pwm);\n  } else if (speed < 0) {\n    pcaDigitalWrite(PCA_CH_M1_AIN1, LOW);\n    pcaDigitalWrite(PCA_CH_M1_AIN2, HIGH);\n    pcaSetDuty(PCA_CH_M1_PWM, pwm);\n  } else {\n    pcaSetDuty(PCA_CH_M1_PWM, 0);\n    pcaDigitalWrite(PCA_CH_M1_AIN1, LOW);\n    pcaDigitalWrite(PCA_CH_M1_AIN2, LOW);\n  }\n}\n\nvoid Motor2_Run(int speed) {\n  speed = constrain(speed, -255, 255);\n  uint16_t pwm = speedToPwm12(speed);\n\n  if (speed > 0) {\n    pcaDigitalWrite(PCA_CH_M2_BIN1, HIGH);\n    pcaDigitalWrite(PCA_CH_M2_BIN2, LOW);\n    pcaSetDuty(PCA_CH_M2_PWM, pwm);\n  } else if (speed < 0) {\n    pcaDigitalWrite(PCA_CH_M2_BIN1, LOW);\n    pcaDigitalWrite(PCA_CH_M2_BIN2, HIGH);\n    pcaSetDuty(PCA_CH_M2_PWM, pwm);\n  } else {\n    pcaSetDuty(PCA_CH_M2_PWM, 0);\n    pcaDigitalWrite(PCA_CH_M2_BIN1, LOW);\n    pcaDigitalWrite(PCA_CH_M2_BIN2, LOW);\n  }\n}\n\nvoid Motor3_Run(int power) {\n  power = constrain(power, -255, 255);\n  uint16_t pwm = speedToPwm12(power);\n\n  if (power == 0) {\n    pcaSetDuty(PCA_CH_VIB_IA, 0);\n    pcaSetDuty(PCA_CH_VIB_IB, 0);\n  } else if (power > 0) {\n    pcaSetDuty(PCA_CH_VIB_IA, pwm);\n    pcaSetDuty(PCA_CH_VIB_IB, 0);\n  } else {\n    pcaSetDuty(PCA_CH_VIB_IA, 0);\n    pcaSetDuty(PCA_CH_VIB_IB, pwm);\n  }\n}",
+    "new": "// 电机索引：0=Motor1  1=Motor2  2=振动电机\nint      motorTargetValue[3] = {0, 0, 0};\nint      motorRampValue[3] = {0, 0, 0};\nuint32_t motorRampLastMs[3] = {0, 0, 0};\nuint32_t motorLastStartMs = 0;\n\n// 直接把速度写到 PCA9685（内部函数，不再对外调用）\nvoid MotorRaw_Apply(int idx, int speed) {\n  speed = constrain(speed, -255, 255);\n  uint16_t pwm = speedToPwm12(speed);\n\n  if (idx == 0) {\n    if (speed > 0) {\n      pcaDigitalWrite(PCA_CH_M1_AIN1, HIGH);\n      pcaDigitalWrite(PCA_CH_M1_AIN2, LOW);\n      pcaSetDuty(PCA_CH_M1_PWM, pwm);\n    } else if (speed < 0) {\n      pcaDigitalWrite(PCA_CH_M1_AIN1, LOW);\n      pcaDigitalWrite(PCA_CH_M1_AIN2, HIGH);\n      pcaSetDuty(PCA_CH_M1_PWM, pwm);\n    } else {\n      pcaSetDuty(PCA_CH_M1_PWM, 0);\n      pcaDigitalWrite(PCA_CH_M1_AIN1, LOW);\n      pcaDigitalWrite(PCA_CH_M1_AIN2, LOW);\n    }\n  } else if (idx == 1) {\n    if (speed > 0) {\n      pcaDigitalWrite(PCA_CH_M2_BIN1, HIGH);\n      pcaDigitalWrite(PCA_CH_M2_BIN2, LOW);\n      pcaSetDuty(PCA_CH_M2_PWM, pwm);\n    } else if (speed < 0) {\n      pcaDigitalWrite(PCA_CH_M2_BIN1, LOW);\n      pcaDigitalWrite(PCA_CH_M2_BIN2, HIGH);\n      pcaSetDuty(PCA_CH_M2_PWM, pwm);\n    } else {\n      pcaSetDuty(PCA_CH_M2_PWM, 0);\n      pcaDigitalWrite(PCA_CH_M2_BIN1, LOW);\n      pcaDigitalWrite(PCA_CH_M2_BIN2, LOW);\n    }\n  } else {\n    if (speed == 0) {\n      pcaSetDuty(PCA_CH_VIB_IA, 0);\n      pcaSetDuty(PCA_CH_VIB_IB, 0);\n    } else if (speed > 0) {\n      pcaSetDuty(PCA_CH_VIB_IA, pwm);\n      pcaSetDuty(PCA_CH_VIB_IB, 0);\n    } else {\n      pcaSetDuty(PCA_CH_VIB_IA, 0);\n      pcaSetDuty(PCA_CH_VIB_IB, pwm);\n    }\n  }\n}\n\n// 设置目标速度：软启动时只走一小步，其余交给 Motor_UpdateRamp() 继续爬升。\n// 停止（0）永远立即生效，保证安全。\nvoid Motor_SetTarget(int idx, int speed) {\n  speed = constrain(speed, -255, 255);\n  motorTargetValue[idx] = speed;\n\n  if (!motorSoftStartEnabled || speed == 0) {\n    motorRampValue[idx] = speed;\n    MotorRaw_Apply(idx, speed);\n    return;\n  }\n\n  // 从 0 起步时打一条日志，便于观察软启动（不再有任何错峰/延后）\n  if (motorRampValue[idx] == 0) {\n    logPrintf(\"[MOTOR] softstart idx=%d target=%d\", idx, speed);\n  }\n\n  int delta = speed - motorRampValue[idx];\n  if (delta > motorRampStep) delta = motorRampStep;\n  if (delta < -motorRampStep) delta = -motorRampStep;\n  motorRampValue[idx] += delta;\n  motorRampLastMs[idx] = millis();\n  MotorRaw_Apply(idx, motorRampValue[idx]);\n}\n\n// 由 motorTask 每毫秒调用，把各电机现有速度缓慢推向目标值\nvoid Motor_UpdateRamp() {\n  if (!motorSoftStartEnabled) return;\n\n  uint32_t now = millis();\n\n  for (int i = 0; i < 3; i++) {\n    int tgt = motorTargetValue[i];\n    if (motorRampValue[i] == tgt) continue;\n    if (now - motorRampLastMs[i] < motorRampIntervalMs) continue;\n\n    int delta = tgt - motorRampValue[i];\n    if (delta > motorRampStep) delta = motorRampStep;\n    if (delta < -motorRampStep) delta = -motorRampStep;\n    motorRampValue[i] += delta;\n    motorRampLastMs[i] = now;\n    MotorRaw_Apply(i, motorRampValue[i]);\n\n    if (motorRampValue[i] == tgt) {\n      logPrintf(\"[MOTOR] ramp done idx=%d value=%d\", i, tgt);\n    }\n  }\n}\n\nvoid Motor1_Run(int speed) {\n  Motor_SetTarget(0, speed);\n}\n\nvoid Motor2_Run(int speed) {\n  Motor_SetTarget(1, speed);\n}\n\nvoid Motor3_Run(int power) {\n  Motor_SetTarget(2, power);\n}",
+    "tag": "电机软启动斜坡",
+    "line": 995,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "void motorTask(void *parameter) {\n  while (true) {\n    processMotorCommand();\n    vTaskDelay(pdMS_TO_TICKS(1));\n  }\n}",
+    "new": "void motorTask(void *parameter) {\n  while (true) {\n    processMotorCommand();\n    Motor_UpdateRamp();      // 软启动斜坡（只削启动冲击，不做任何错峰）\n    vTaskDelay(pdMS_TO_TICKS(1));\n  }\n}",
+    "tag": "motorTask 里推进斜坡",
+    "line": 1165,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  // 载入音频 AGC / 噪声门参数（NVS 记忆，可随时用 /audio 在线调整）\n  Audio_LoadConfig();",
+    "new": "  // 载入音频 AGC / 噪声门参数（NVS 记忆，可随时用 /audio 在线调整）\n  Audio_LoadConfig();\n\n  // 载入输出保护参数（软启动 / 舵机软限位）\n  Protection_LoadConfig();",
+    "tag": "setup 载入保护参数",
+    "line": 1182,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  // 音频 AGC / 噪声门在线调整（/audio）\n  server.on(\"/audio\", HTTP_GET, handleAudioConfig);",
+    "new": "  // 音频 AGC / 噪声门在线调整（/audio）\n  server.on(\"/audio\", HTTP_GET, handleAudioConfig);\n\n  // 输出保护参数在线调整（/protect）\n  server.on(\"/protect\", HTTP_GET, handleProtect);",
+    "tag": "setup 注册 /protect 路由",
+    "line": 1193,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "// ====================== setup =========================",
+    "new": "// ====================== 输出保护接口 ======================\n// 用法：/protect 查看；/protect?motor=1&ramp_step=20&ramp_ms=10&servo_margin=2 调整\nvoid handleProtect() {\n  bool changed = false;\n\n  if (server.hasArg(\"motor\")) {\n    motorSoftStartEnabled = (server.arg(\"motor\").toInt() != 0);\n    changed = true;\n  }\n  if (server.hasArg(\"ramp_step\")) {\n    motorRampStep = constrain(server.arg(\"ramp_step\").toInt(), 1, 255);\n    changed = true;\n  }\n  if (server.hasArg(\"ramp_ms\")) {\n    motorRampIntervalMs = (uint32_t)constrain(server.arg(\"ramp_ms\").toInt(), 1, 200);\n    changed = true;\n  }\n  if (server.hasArg(\"servo_margin\")) {\n    servoSafeMarginPercent = constrain(server.arg(\"servo_margin\").toFloat(), 0.0f, 20.0f);\n    changed = true;\n  }\n\n  if (changed) {\n    Protection_SaveConfig();\n    logPrintf(\"[PROTECT] softstart=%d step=%d ramp_ms=%lu servo_margin=%.1f%%\",\n              motorSoftStartEnabled ? 1 : 0, motorRampStep,\n              (unsigned long)motorRampIntervalMs,\n              servoSafeMarginPercent);\n  }\n\n  String json = \"{\";\n  json += \"\\\"softstart\\\":\" + String(motorSoftStartEnabled ? \"true\" : \"false\") + \",\";\n  json += \"\\\"ramp_step\\\":\" + String(motorRampStep) + \",\";\n  json += \"\\\"ramp_ms\\\":\" + String((unsigned long)motorRampIntervalMs) + \",\";\n  json += \"\\\"servo_margin_pct\\\":\" + String(servoSafeMarginPercent, 1) + \",\";\n  json += \"\\\"servo_min_mm\\\":\" + String(ServoSafeMinMM(), 3) + \",\";\n  json += \"\\\"servo_max_mm\\\":\" + String(ServoSafeMaxMM(), 3);\n  json += \"}\";\n\n  server.send(200, \"application/json\", json);\n}\n\n// ====================== setup =========================",
+    "tag": "/protect 接口",
+    "line": 1204,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "uint16_t servoCurrentUs = SERVO_MIN_US;",
+    "new": "uint16_t servoCurrentUs = SERVO_MIN_US;\n// 舵机是否处于\"卸力\"状态（PWM 已关闭，舵机不受力、可能被负载推回）\nbool servoReleased = false;",
+    "tag": "舵机卸力状态变量",
+    "line": 1258,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "void Servo_SetPulseUs(uint16_t pulseUs) {\n  pulseUs = constrain(pulseUs, SERVO_MIN_US, SERVO_MAX_US);\n  uint16_t count = servoPulseUsToCount(pulseUs);\n  pca9685.setPWM(PCA_CH_SERVO_OR_STEP, 0, count);\n}",
+    "new": "void Servo_SetPulseUs(uint16_t pulseUs) {\n  pulseUs = constrain(pulseUs, SERVO_MIN_US, SERVO_MAX_US);\n  uint16_t count = servoPulseUsToCount(pulseUs);\n  pca9685.setPWM(PCA_CH_SERVO_OR_STEP, 0, count);\n  servoReleased = false;   // 一旦重新下发脉宽，即回到\"限位（受力）\"状态\n}",
+    "tag": "下发脉宽即恢复限位",
+    "line": 1266,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "void Servo_StopSignal() {\n  pcaSetDuty(PCA_CH_SERVO_OR_STEP, 0);\n  Serial.println(\"[SERVO] PWM signal off\");\n}",
+    "new": "void Servo_StopSignal() {\n  pcaSetDuty(PCA_CH_SERVO_OR_STEP, 0);\n  servoReleased = true;    // 标记为\"已卸力\"\n  Serial.println(\"[SERVO] PWM signal off (released)\");\n}",
+    "tag": "停信号标记卸力",
+    "line": 1281,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  // 关闭舵机 PWM 信号。一般不用于普通停止，仅在需要释放舵机时使用。\n  if (server.hasArg(\"off\")) {\n    Servo_StopJog();\n    Servo_StopSignal();\n    server.send(200, \"text/plain\", \"SERVO_OFF\");\n    return;\n  }",
+    "new": "  // 卸力：关闭舵机 PWM 信号，舵机不再受力（有负载时位置可能被推回）\n  if (server.hasArg(\"off\")) {\n    Servo_StopJog();\n    Servo_StopSignal();\n    server.send(200, \"text/plain\", \"SERVO_RELEASED\");\n    return;\n  }\n\n  // 限位：恢复 PWM 信号，保持当前位置并继续受力\n  if (server.hasArg(\"on\")) {\n    Servo_StopJog();\n    Servo_SetPulseUs(servoCurrentUs);\n    logPrintf(\"[SERVO] hold restored: %dus\", servoCurrentUs);\n    server.send(200, \"text/plain\", \"SERVO_HOLD\");\n    return;\n  }",
+    "tag": "卸力/限位接口",
+    "line": 1294,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "    json += \"\\\"jogging\\\":\" + String(servoJogging ? \"true\" : \"false\") + \",\";\n    json += \"\\\"speed_mm_s\\\":\" + String(servoJogSpeedMMs, 3);",
+    "new": "    json += \"\\\"jogging\\\":\" + String(servoJogging ? \"true\" : \"false\") + \",\";\n    json += \"\\\"released\\\":\" + String(servoReleased ? \"true\" : \"false\") + \",\";\n    json += \"\\\"speed_mm_s\\\":\" + String(servoJogSpeedMMs, 3);",
+    "tag": "状态里增加 released",
+    "line": 1321,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "// ====================== setup =========================",
+    "new": "// ====================== PCA9685 寄存器回读（自检）======================\n// 直接读芯片内的 LEDn_ON / LEDn_OFF 寄存器，用来证明\"卸力\"确实把该通道\n// 置成了 ON=0 / OFF=4096（always off，恒低电平、无脉冲），而不是只改了软件标志位。\n//   /pca          回读舵机通道（ch=7）\n//   /pca?ch=N     回读指定通道 0~15\nvoid handlePcaRead() {\n  int ch = 7;\n  if (server.hasArg(\"ch\")) {\n    ch = constrain(server.arg(\"ch\").toInt(), 0, 15);\n  }\n\n  uint8_t reg = 0x06 + 4 * (uint8_t)ch;   // LED0_ON_L + 4*ch\n\n  Wire.beginTransmission(PCA9685_ADDR);\n  Wire.write(reg);\n  uint8_t err = Wire.endTransmission(false);\n\n  uint16_t onVal = 0xFFFF;\n  uint16_t offVal = 0xFFFF;\n\n  if (err == 0 && Wire.requestFrom((uint8_t)PCA9685_ADDR, (uint8_t)4) == 4) {\n    uint8_t b0 = Wire.read();\n    uint8_t b1 = Wire.read();\n    uint8_t b2 = Wire.read();\n    uint8_t b3 = Wire.read();\n    onVal = (uint16_t)b0 | ((uint16_t)b1 << 8);\n    offVal = (uint16_t)b2 | ((uint16_t)b3 << 8);\n  }\n\n  String json = \"{\";\n  json += \"\\\"ch\\\":\" + String(ch) + \",\";\n  json += \"\\\"reg\\\":\" + String(reg) + \",\";\n  json += \"\\\"i2c_err\\\":\" + String(err) + \",\";\n  json += \"\\\"on\\\":\" + String(onVal) + \",\";\n  json += \"\\\"off\\\":\" + String(offVal) + \",\";\n  json += \"\\\"always_off\\\":\" + String((err == 0 && onVal == 0 && offVal == 4096) ? \"true\" : \"false\") + \",\";\n  json += \"\\\"servo_released\\\":\" + String(servoReleased ? \"true\" : \"false\") + \",\";\n  json += \"\\\"servo_pulse_us\\\":\" + String(servoCurrentUs);\n  json += \"}\";\n\n  server.send(200, \"application/json\", json);\n}\n\n// ====================== setup =========================",
+    "tag": "/pca 寄存器回读接口",
+    "line": 1334,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  // 输出保护参数在线调整（/protect）\n  server.on(\"/protect\", HTTP_GET, handleProtect);",
+    "new": "  // 输出保护参数在线调整（/protect）\n  server.on(\"/protect\", HTTP_GET, handleProtect);\n\n  // PCA9685 寄存器回读（自检用）\n  server.on(\"/pca\", HTTP_GET, handlePcaRead);",
+    "tag": "setup 注册 /pca 路由",
+    "line": 1383,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "const uint32_t CAMERA_IDLE_TIMEOUT_MS = 10000; // 无客户端10秒关闭摄像头",
+    "new": "// 摄像头\"活动\"时间戳：只有真正用到摄像头的操作才刷新它\n// （拉流、拍照、录像、改配置、对焦）。纯状态查询（/camera/status、\n// focus?cmd=status）不算活动，否则网页一直开着就会把摄像头拖在通电状态。\nvolatile uint32_t lastCameraActivityMs = 0;\n\n// 最近一次分辨率切换的实际耗时（毫秒），由 /camera/config 回报给前端，\n// 前端据此决定视频流何时重连（取代原来的固定盲等）。\n// 必须定义在 handleCameraConfig 之前。\nuint32_t lastFramesizeSwitchMs = 0;\n\n// 空闲多久后自动待机（/cam?idle=N 在线调整，存 NVS；0 = 不自动待机）\nuint32_t cameraIdleTimeoutMs = 20000;\n\n// 是否需要唤醒摄像头：新设备接入、网页点\"开启\"、拍照/录像等请求会置位；\n// 自动待机后清零，避免\"刚待机又被自动开机\"来回折腾。\nvolatile bool cameraWakeRequested = false;\n\n// 上一次的 AP 客户端数（用于识别\"新设备接入\"）\nint lastStationCount = 0;\n\nvoid Camera_NoteActivity() {\n  lastCameraActivityMs = millis();\n  cameraWakeRequested = true;\n}",
+    "tag": "摄像头活动时间戳与唤醒标志",
+    "line": 1406,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  // 有设备连接 QRobot WiFi 且用户没有关闭摄像头时自动启动\n  if (WiFi.softAPgetStationNum() > 0 && cameraEnableRequest) {",
+    "new": "  // 只在\"客户端数增加\"的那一次唤醒摄像头。原来只要 AP 上有设备就一直开机，\n  // 于是自动待机刚断电就会立刻被重新拉起，摄像头实际上从未真正断电。\n  int stations = WiFi.softAPgetStationNum();\n\n  if (stations > lastStationCount) {\n    logPrintf(\"[Camera] new WiFi client (%d->%d), wake camera\", lastStationCount, stations);\n    cameraWakeRequested = true;\n  }\n\n  if (stations == 0) {\n    cameraWakeRequested = false;   // 所有设备都断开 → 复位唤醒标志\n  }\n\n  lastStationCount = stations;\n\n  if (cameraWakeRequested && cameraEnableRequest) {",
+    "tag": "自动开机改为仅在新设备接入时触发",
+    "line": 1435,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  if (WiFi.softAPgetStationNum() == 0)\n  {\n    if (millis() - lastCameraWifiSeenTime > CAMERA_IDLE_TIMEOUT_MS)\n    {\n      logPrint(\"[Camera] no WiFi client, auto shutdown\");\n\n      if (videoRecording) {\n        Video_StopRecording(\"wifi disconnected\");\n      }\n\n      streamStopRequested = true;\n      closeActiveStreamConnection();\n\n      if (waitForStreamClientsToExit(1200))\n      {\n        esp_err_t err = esp_camera_deinit();\n\n        if (err == ESP_OK)\n        {\n          setCameraPower(false);\n\n          cameraOn = false;\n          cameraInitialized = false;\n\n          ov5640AfReady = false;\n          ov5640AfTriedInit = false;\n          ov5640AfLastStatus = \"摄像头未开启\";\n\n          logPrint(\"[Camera] auto shutdown complete\");\n        }\n      }\n    }\n  }\n}",
+    "new": "  // 有人正在拉流就绝不待机\n  if (activeStreamClients > 0) return;\n\n  // 按\"摄像头活动\"判空闲（原来是按\"AP 有没有客户端\"，只要连着热点就永不待机）\n  if (millis() - lastCameraActivityMs < cameraIdleTimeoutMs) return;\n\n  logPrintf(\"[Camera] idle %lus -> auto shutdown (power off)\",\n            (unsigned long)((millis() - lastCameraActivityMs) / 1000));\n\n  if (videoRecording) {\n    Video_StopRecording(\"camera idle\");\n  }\n\n  streamStopRequested = true;\n  closeActiveStreamConnection();\n  waitForStreamClientsToExit(1200);   // 超时也继续往下走\n\n  esp_err_t err = esp_camera_deinit();\n  if (err != ESP_OK) {\n    logPrintf(\"[Camera] deinit returned %d (仍然断电)\", err);\n  }\n\n  // 关键修复：无论 deinit 是否成功都必须关掉摄像头电源，\n  // 否则 OV5640 会一直通电发热耗电（原实现把断电放在 deinit 成功分支里）。\n  setCameraPower(false);\n\n  cameraOn = false;\n  cameraInitialized = false;\n\n  ov5640AfReady = false;\n  ov5640AfTriedInit = false;\n  ov5640AfLastStatus = \"摄像头未开启\";\n\n  cameraWakeRequested = false;   // 待机后不再自动拉起，等下一次真实需求\n  lastCameraActivityMs = millis();\n\n  logPrint(\"[Camera] auto shutdown complete (camera power OFF)\");\n}",
+    "tag": "自动待机改为按活动判空闲且必定断电",
+    "line": 1457,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  const int sockfd = httpd_req_to_sockfd(req);\n  activeStreamSockfd = sockfd;\n  activeStreamClients++;",
+    "new": "  const int sockfd = httpd_req_to_sockfd(req);\n  activeStreamSockfd = sockfd;\n  activeStreamClients++;\n  Camera_NoteActivity();   // 有人拉流 = 正在使用摄像头",
+    "tag": "拉流连接记为活动",
+    "line": 1533,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "    activeStreamClients--;\n    if (activeStreamClients <= 0) {\n      activeStreamClients = 0;\n      activeStreamSockfd = -1;\n    }\n    return res;",
+    "new": "    activeStreamClients--;\n    if (activeStreamClients <= 0) {\n      activeStreamClients = 0;\n      activeStreamSockfd = -1;\n      Camera_NoteActivity();   // 最后一个客户端离开，从这里开始计空闲\n    }\n    return res;",
+    "tag": "拉流异常退出记为活动",
+    "line": 1544,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  activeStreamClients--;\n\n  if (activeStreamClients <= 0) {\n    activeStreamClients = 0;\n    activeStreamSockfd = -1;\n  }",
+    "new": "  activeStreamClients--;\n\n  if (activeStreamClients <= 0) {\n    activeStreamClients = 0;\n    activeStreamSockfd = -1;\n    Camera_NoteActivity();   // 最后一个客户端离开，从这里开始计空闲\n  }",
+    "tag": "拉流正常退出记为活动",
+    "line": 1561,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "void handleCameraConfig() {",
+    "new": "void handleCameraConfig() {\n  Camera_NoteActivity();",
+    "tag": "改配置记为活动",
+    "line": 1578,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "void handlePhotoCapture() {",
+    "new": "void handlePhotoCapture() {\n  Camera_NoteActivity();",
+    "tag": "拍照记为活动",
+    "line": 1578,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "void handleVideoStart() {",
+    "new": "void handleVideoStart() {\n  Camera_NoteActivity();",
+    "tag": "录像记为活动",
+    "line": 1578,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  if (state == \"on\") {\n    cameraEnableRequest = true;",
+    "new": "  if (state == \"on\") {\n    cameraEnableRequest = true;\n    Camera_NoteActivity();   // 用户主动开启摄像头",
+    "tag": "开启摄像头记为活动",
+    "line": 1589,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  String cmd = \"status\";\n  if (server.hasArg(\"cmd\")) {\n    cmd = server.arg(\"cmd\");\n    cmd.toLowerCase();\n  }",
+    "new": "  String cmd = \"status\";\n  if (server.hasArg(\"cmd\")) {\n    cmd = server.arg(\"cmd\");\n    cmd.toLowerCase();\n  }\n\n  // 只有真正触发对焦的命令才算\"在使用摄像头\"；\n  // status 查询不算，否则网页每 3 秒轮询就会让摄像头永远无法待机。\n  if (cmd != \"status\") {\n    Camera_NoteActivity();\n  }",
+    "tag": "对焦命令记为活动",
+    "line": 1598,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "// ====================== 输出保护接口 ======================",
+    "new": "// ====================== 摄像头状态诊断接口 ======================\n// 用来客观确认\"待机时摄像头到底有没有断电\"：\n//   /cam            查看 on / power_level / idle_ms / stream_clients 等\n//   /cam?idle=20    设置空闲待机秒数（0 = 不自动待机），存 NVS\nvoid handleCamDiag() {\n  if (server.hasArg(\"idle\")) {\n    int sec = constrain(server.arg(\"idle\").toInt(), 0, 3600);\n    cameraIdleTimeoutMs = (uint32_t)sec * 1000UL;\n\n    preferences.begin(\"cam\", false);\n    preferences.putInt(\"idle\", sec);\n    preferences.end();\n\n    logPrintf(\"[Camera] idle timeout set to %d s\", sec);\n  }\n\n  String json = \"{\";\n  json += \"\\\"on\\\":\" + String(cameraOn ? \"true\" : \"false\") + \",\";\n  json += \"\\\"starting\\\":\" + String(cameraStarting ? \"true\" : \"false\") + \",\";\n  json += \"\\\"initialized\\\":\" + String(cameraInitialized ? \"true\" : \"false\") + \",\";\n  // 真实指标：驱动是否还挂着传感器（摄像头断电/反初始化后为 false）\n  json += \"\\\"sensor_ok\\\":\" + String(esp_camera_sensor_get() != NULL ? \"true\" : \"false\") + \",\";\n  json += \"\\\"power_pin\\\":\" + String(CAM_POWER_PIN) + \",\";\n  json += \"\\\"power_level\\\":\" + String(digitalRead(CAM_POWER_PIN)) + \",\";\n  json += \"\\\"power_on_level\\\":\" + String(CAM_POWER_ON_LEVEL) + \",\";\n  json += \"\\\"power_off_level\\\":\" + String(CAM_POWER_OFF_LEVEL) + \",\";\n  json += \"\\\"stations\\\":\" + String(WiFi.softAPgetStationNum()) + \",\";\n  json += \"\\\"stream_clients\\\":\" + String(activeStreamClients) + \",\";\n  json += \"\\\"idle_ms\\\":\" + String((unsigned long)(millis() - lastCameraActivityMs)) + \",\";\n  json += \"\\\"idle_timeout_ms\\\":\" + String((unsigned long)cameraIdleTimeoutMs) + \",\";\n  json += \"\\\"wake_requested\\\":\" + String(cameraWakeRequested ? \"true\" : \"false\");\n  json += \"}\";\n\n  server.send(200, \"application/json\", json);\n}\n\n// ====================== 输出保护接口 ======================",
+    "tag": "/cam 诊断接口",
+    "line": 1623,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  // 载入输出保护参数（软启动 / 舵机软限位）\n  Protection_LoadConfig();",
+    "new": "  // 载入输出保护参数（软启动 / 舵机软限位）\n  Protection_LoadConfig();\n\n  // 载入摄像头空闲待机秒数（NVS，可用 /cam?idle=N 调整）\n  preferences.begin(\"cam\", true);\n  cameraIdleTimeoutMs = (uint32_t)constrain(preferences.getInt(\"idle\", 20), 0, 3600) * 1000UL;\n  preferences.end();",
+    "tag": "setup 载入摄像头待机时间",
+    "line": 1665,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  // PCA9685 寄存器回读（自检用）\n  server.on(\"/pca\", HTTP_GET, handlePcaRead);",
+    "new": "  // PCA9685 寄存器回读（自检用）\n  server.on(\"/pca\", HTTP_GET, handlePcaRead);\n\n  // 摄像头状态诊断与待机时间调整（/cam）\n  server.on(\"/cam\", HTTP_GET, handleCamDiag);",
+    "tag": "setup 注册 /cam 路由",
+    "line": 1678,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "void handleDownloadSDFile() {\n  if (!sdReady) {\n    downloadServer.send(500, \"text/plain\", \"SD_NOT_READY\");\n    return;\n  }\n\n  if (!downloadServer.hasArg(\"path\")) {\n    downloadServer.send(400, \"text/plain\", \"Missing path\");\n    return;\n  }\n\n  String path = downloadServer.arg(\"path\");\n  if (!path.startsWith(\"/\")) path = \"/\" + path;\n\n  // 防止刚结束录像时AVI仍处于写入状态\n  if (videoRecording && path.endsWith(\".avi\")) {\n    downloadServer.send(409, \"text/plain\", \"VIDEO_RECORDING\");\n    return;\n  }\n\n  File file = SD.open(path, FILE_READ);\n\n  if (!file || file.isDirectory()) {\n    downloadServer.send(404, \"text/plain\", \"FILE_NOT_FOUND\");\n    return;\n  }\n\n  String filename = path.substring(path.lastIndexOf('/') + 1);\n\n  String contentType = \"application/octet-stream\";\n\n  if (path.endsWith(\".avi\")) {\n    contentType = \"video/x-msvideo\";\n  } else if (path.endsWith(\".jpg\") || path.endsWith(\".jpeg\")) {\n    contentType = \"image/jpeg\";\n  } else if (path.endsWith(\".zip\")) {\n    contentType = \"application/zip\";\n  }\n\n\n  WiFiClient client = downloadServer.client();\n\n  uint32_t totalSize = file.size();\n\n  String header =\n      \"HTTP/1.1 200 OK\\r\\n\"\n      \"Content-Type: \" + contentType + \"\\r\\n\" +\n      \"Content-Length: \" + String(totalSize) + \"\\r\\n\" +\n      \"Content-Disposition: attachment; filename=\\\"\" + filename + \"\\\"\\r\\n\" +\n      \"Accept-Ranges: bytes\\r\\n\"\n      \"Cache-Control: no-cache\\r\\n\"\n      \"Connection: close\\r\\n\\r\\n\";\n\n  client.print(header);\n  client.flush();\n\n\n  uint8_t buffer[4096];\n\n  while (file.available()) {\n\n    size_t len = file.read(buffer, sizeof(buffer));\n\n    if (len > 0) {\n\n      size_t sent = 0;\n\n      while (sent < len) {\n\n        size_t n = client.write(buffer + sent, len - sent);\n\n        if (n == 0) {\n          delay(1);\n          continue;\n        }\n\n        sent += n;\n      }\n    }\n\n    delay(1);\n    yield();\n  }\n\n\n  file.close();\n\n  delay(10);\n\n  client.stop();\n}",
+    "new": "// 解析 \"Range: bytes=a-b\" / \"bytes=a-\" / \"bytes=-N\"（只支持单区间）\n// 返回 true 表示解析出可用区间；bad=true 表示语法/范围不合法（应回 416）\nstatic bool parseRangeHeader(const String &spec, uint32_t fileSize,\n                             uint32_t &start, uint32_t &end, bool &bad) {\n  start = 0;\n  end = (fileSize > 0) ? (fileSize - 1) : 0;\n  bad = false;\n\n  if (!spec.startsWith(\"bytes=\")) {\n    bad = true;\n    return false;\n  }\n\n  String s = spec.substring(6);\n  int comma = s.indexOf(',');          // 多区间只取第一段（够用且实现简单）\n  if (comma >= 0) s = s.substring(0, comma);\n  s.trim();\n\n  int dash = s.indexOf('-');\n  if (dash < 0) {\n    bad = true;\n    return false;\n  }\n\n  String firstStr = s.substring(0, dash);\n  String lastStr = s.substring(dash + 1);\n  firstStr.trim();\n  lastStr.trim();\n\n  if (firstStr.length() == 0) {\n    // bytes=-N：最后 N 字节\n    long n = lastStr.toInt();\n    if (n <= 0 || fileSize == 0) {\n      bad = true;\n      return false;\n    }\n    if ((uint32_t)n > fileSize) n = (long)fileSize;\n    start = fileSize - (uint32_t)n;\n    end = fileSize - 1;\n    return true;\n  }\n\n  long a = firstStr.toInt();\n  if (a < 0 || (uint32_t)a >= fileSize) {\n    bad = true;\n    return false;\n  }\n\n  long b = (lastStr.length() > 0) ? lastStr.toInt() : (long)fileSize - 1;\n  if (b < a) {\n    bad = true;\n    return false;\n  }\n  if ((uint32_t)b > fileSize - 1) b = (long)fileSize - 1;\n\n  start = (uint32_t)a;\n  end = (uint32_t)b;\n  return true;\n}\n\nvoid handleDownloadSDFile() {\n  HTTPMethod reqMethod = downloadServer.method();\n\n  // GET 取数据；HEAD 只取头部（播放器探测用）；其它方法拒绝。\n  if (reqMethod != HTTP_GET && reqMethod != HTTP_HEAD) {\n    downloadServer.send(405, \"text/plain\", \"METHOD_NOT_ALLOWED\");\n    return;\n  }\n\n  if (!sdReady) {\n    downloadServer.send(500, \"text/plain\", \"SD_NOT_READY\");\n    return;\n  }\n\n  if (!downloadServer.hasArg(\"path\")) {\n    downloadServer.send(400, \"text/plain\", \"Missing path\");\n    return;\n  }\n\n  String path = downloadServer.arg(\"path\");\n  if (!path.startsWith(\"/\")) path = \"/\" + path;\n\n  // 防止刚结束录像时AVI仍处于写入状态\n  if (videoRecording && path.endsWith(\".avi\")) {\n    downloadServer.send(409, \"text/plain\", \"VIDEO_RECORDING\");\n    return;\n  }\n\n  File file = SD.open(path, FILE_READ);\n\n  if (!file || file.isDirectory()) {\n    downloadServer.send(404, \"text/plain\", \"FILE_NOT_FOUND\");\n    return;\n  }\n\n  String filename = path.substring(path.lastIndexOf('/') + 1);\n\n  String contentType = \"application/octet-stream\";\n\n  if (path.endsWith(\".avi\")) {\n    contentType = \"video/x-msvideo\";\n  } else if (path.endsWith(\".jpg\") || path.endsWith(\".jpeg\")) {\n    contentType = \"image/jpeg\";\n  } else if (path.endsWith(\".zip\")) {\n    contentType = \"application/zip\";\n  }\n\n  WiFiClient client = downloadServer.client();\n  uint32_t fileSize = file.size();\n\n  // ---------- HTTP Range：断点续传 / 播放器拖进度条 ----------\n  uint32_t start = 0;\n  uint32_t end = (fileSize > 0) ? (fileSize - 1) : 0;\n  bool isRange = false;\n  bool rangeBad = false;\n\n  if (downloadServer.hasHeader(\"Range\")) {\n    String spec = downloadServer.header(\"Range\");\n    spec.trim();\n    if (spec.length() > 0) {\n      bool ok = parseRangeHeader(spec, fileSize, start, end, rangeBad);\n      isRange = ok && !rangeBad;\n    }\n  }\n\n  if (isRange || rangeBad) {\n    logPrintf(\"[DOWNLOAD] range %s -> %lu-%lu/%lu\",\n              rangeBad ? \"INVALID\" : \"OK\",\n              (unsigned long)start, (unsigned long)end, (unsigned long)fileSize);\n  }\n\n  if (rangeBad) {\n    String h = \"HTTP/1.1 416 Range Not Satisfiable\\r\\n\"\n               \"Content-Range: bytes */\" + String(fileSize) + \"\\r\\n\"\n               \"Content-Length: 0\\r\\n\"\n               \"Accept-Ranges: bytes\\r\\n\"\n               \"Connection: close\\r\\n\\r\\n\";\n    client.print(h);\n    client.flush();\n    file.close();\n    delay(10);\n    client.stop();\n    return;\n  }\n\n  uint32_t contentLen = (fileSize == 0) ? 0 : (end - start + 1);\n\n  String header = isRange ? String(\"HTTP/1.1 206 Partial Content\\r\\n\")\n                          : String(\"HTTP/1.1 200 OK\\r\\n\");\n  header += \"Content-Type: \" + contentType + \"\\r\\n\";\n  header += \"Content-Length: \" + String(contentLen) + \"\\r\\n\";\n\n  if (isRange) {\n    header += \"Content-Range: bytes \" + String(start) + \"-\" + String(end) + \"/\" + String(fileSize) + \"\\r\\n\";\n  }\n\n  header += \"Content-Disposition: attachment; filename=\\\"\" + filename + \"\\\"\\r\\n\";\n  header += \"Accept-Ranges: bytes\\r\\n\";\n  header += \"Cache-Control: no-cache\\r\\n\";\n  header += \"Connection: close\\r\\n\\r\\n\";\n\n  client.print(header);\n  client.flush();\n\n  // HEAD：只回头部，不发正文\n  if (reqMethod == HTTP_HEAD) {\n    file.close();\n    delay(10);\n    client.stop();\n    return;\n  }\n\n  if (contentLen > 0) {\n    file.seek(start);\n\n    uint8_t buffer[4096];\n    uint32_t remaining = contentLen;\n\n    while (remaining > 0) {\n\n      size_t want = (remaining > sizeof(buffer)) ? sizeof(buffer) : (size_t)remaining;\n      size_t len = file.read(buffer, want);\n\n      if (len == 0) break;\n\n      size_t sent = 0;\n\n      while (sent < len) {\n\n        size_t n = client.write(buffer + sent, len - sent);\n\n        if (n == 0) {\n          delay(1);\n          continue;\n        }\n\n        sent += n;\n      }\n\n      remaining -= len;\n      delay(1);\n      yield();\n    }\n  }\n\n  file.close();\n\n  delay(10);\n\n  client.stop();\n}",
+    "tag": "82 端口 Range 支持",
+    "line": 1695,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  downloadServer.on(\"/download/file\", HTTP_GET, handleDownloadSDFile);",
+    "new": "  // 用 HTTP_ANY 注册，才能同时接住 GET 与 HEAD（播放器常用 HEAD 探测文件大小）\n  downloadServer.on(\"/download/file\", HTTP_ANY, handleDownloadSDFile);",
+    "tag": "下载路由支持 HEAD",
+    "line": 2001,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  downloadServer.begin();",
+    "new": "  // ESP32 WebServer 默认不收集 Range 头，必须显式注册后才能读到，\n  // 否则 hasHeader(\"Range\") 永远是 false、Range 请求退化成整文件下载。\n  static const char *downloadHeaderKeys[] = {\"Range\"};\n  downloadServer.collectHeaders(downloadHeaderKeys, 1);\n\n  downloadServer.begin();",
+    "tag": "注册 Range 请求头",
+    "line": 2008,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "// 上一次的 AP 客户端数（用于识别\"新设备接入\"）\nint lastStationCount = 0;",
+    "new": "// 上一次的 AP 客户端数（用于识别\"新设备接入\"）\nint lastStationCount = 0;\n\n// 关闭摄像头时 deinit 是否失败过（失败也必须断电，下次开机前补一次反初始化）\nbool cameraDeinitFailed = false;\nesp_err_t lastCameraDeinitErr = ESP_OK;",
+    "tag": "deinit 失败标志",
+    "line": 2025,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "    esp_err_t err = esp_camera_deinit();\n\n    if (err != ESP_OK) {\n      logPrintf(\"[Camera] deinit failed: 0x%x\", err);\n\n      cameraOn = true;\n      streamStopRequested = false;\n\n      server.send(500, \"text/plain\", \"Camera deinit failed\");\n      return;\n    }\n\n    setCameraPower(false);\n    delay(80);",
+    "new": "    esp_err_t err = esp_camera_deinit();\n\n    if (err != ESP_OK) {\n      // 个别情况下第一次 deinit 会因帧缓冲未释放而失败，重试一次\n      logPrintf(\"[Camera] deinit failed: 0x%x, retry\", err);\n      delay(80);\n      err = esp_camera_deinit();\n    }\n\n    lastCameraDeinitErr = err;\n\n    // 关键：无论 deinit 是否成功都必须断电。\n    // 原实现失败时直接 return 500，跳过了 setCameraPower(false)，\n    // 结果\"关闭摄像头\"之后 OV5640 仍在通电耗电发热。\n    if (err != ESP_OK) {\n      cameraDeinitFailed = true;\n      logPrintf(\"[Camera] deinit still failed: 0x%x (仍然断电)\", err);\n    }\n\n    setCameraPower(false);\n    delay(80);",
+    "tag": "关闭摄像头必定断电",
+    "line": 2037,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "bool initCamera() {\n  camera_config_t config;",
+    "new": "bool initCamera() {\n  // 上次关闭时 deinit 失败过 → 先补一次反初始化，\n  // 否则 esp_camera_init() 会因为驱动仍处于初始化状态而返回 INVALID_STATE。\n  if (cameraDeinitFailed) {\n    logPrint(\"[Camera] previous deinit failed, retry before init\");\n    esp_camera_deinit();\n    cameraDeinitFailed = false;\n    delay(80);\n  }\n\n  camera_config_t config;",
+    "tag": "开机前补 deinit",
+    "line": 2076,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  json += \"\\\"wake_requested\\\":\" + String(cameraWakeRequested ? \"true\" : \"false\");\n  json += \"}\";",
+    "new": "  json += \"\\\"wake_requested\\\":\" + String(cameraWakeRequested ? \"true\" : \"false\") + \",\";\n  json += \"\\\"last_deinit_err\\\":\" + String((int)lastCameraDeinitErr);\n  json += \"}\";",
+    "tag": "/cam 增加 deinit 错误码",
+    "line": 2093,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "// ====================== 输出保护接口 ======================",
+    "new": "// ====================== 摄像头电源开关验证接口 ======================\n// 用法：\n//   /camtest?level=1&init=1   把电源脚强制到电平 1，然后尝试初始化摄像头\n//   /camtest?level=0&init=1   把电源脚强制到电平 0，然后尝试初始化摄像头\n// 判读：若置成\"关\"电平（CAM_POWER_OFF_LEVEL=1）后仍能初始化成功并读到\n//       OV5640 的 PID（0x5640），说明这个电源开关并没有真正切断摄像头供电。\nvoid handleCamTest() {\n  String out = \"\";\n\n  if (server.hasArg(\"level\")) {\n    int lv = server.arg(\"level\").toInt() ? HIGH : LOW;\n    pinMode(CAM_POWER_PIN, OUTPUT);\n    digitalWrite(CAM_POWER_PIN, lv);\n    out += \"forced_level=\" + String(lv) + \";\";\n    delay(200);\n  }\n\n  out += \"power_level=\" + String(digitalRead(CAM_POWER_PIN)) + \";\";\n  out += \"off_level=\" + String(CAM_POWER_OFF_LEVEL) + \";\";\n\n  if (server.hasArg(\"init\")) {\n    if (cameraOn) {\n      out += \"camera_already_on=1;\";\n    } else {\n      delay(300);\n      bool ok = initCamera();\n      out += \"init_ok=\" + String(ok ? 1 : 0) + \";\";\n\n      sensor_t *s = esp_camera_sensor_get();\n      if (s) {\n        out += \"pid=0x\" + String((unsigned int)s->id.PID, HEX) + \";\";\n        out += \"midh=0x\" + String((unsigned int)s->id.MIDH, HEX) + \";\";\n        out += \"midl=0x\" + String((unsigned int)s->id.MIDL, HEX) + \";\";\n        cameraOn = true;\n        cameraInitialized = true;\n      } else {\n        out += \"sensor=NULL;\";\n      }\n    }\n  }\n\n  logPrintf(\"[CAMTEST] %s\", out.c_str());\n  server.send(200, \"text/plain\", out);\n}\n\n// ====================== 输出保护接口 ======================",
+    "tag": "/camtest 电源开关验证",
+    "line": 2109,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  // 摄像头状态诊断与待机时间调整（/cam）\n  server.on(\"/cam\", HTTP_GET, handleCamDiag);",
+    "new": "  // 摄像头状态诊断与待机时间调整（/cam）\n  server.on(\"/cam\", HTTP_GET, handleCamDiag);\n\n  // 摄像头电源开关验证（/camtest）\n  server.on(\"/camtest\", HTTP_GET, handleCamTest);",
+    "tag": "setup 注册 /camtest 路由",
+    "line": 2160,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  sensor_t* s = esp_camera_sensor_get();\n  if (s) {\n    if (s->id.PID == OV5640_PID) {\n      logPrint(\"[Camera] OV5640 detected\");\n    } else {\n      logPrint(\"[Camera] OV2640 detected\");\n    }",
+    "new": "  sensor_t* s = esp_camera_sensor_get();\n  if (s) {\n    if (s->id.PID == OV5640_PID) {\n      logPrint(\"[Camera] OV5640 detected\");\n\n      // OV5640 降温：把 IO 驱动能力从 4x(默认) 降到 1x（寄存器 0x302C 的 bit[7:6]）。\n      // Seeed 官方实测：长时间推流时芯片温度 70°C+ → 约 54°C，动态功耗同步下降。\n      // 注意：只对 OV5640 有效，OV2640 没有该寄存器。\n      s->set_reg(s, 0x302C, 0xC0, 0x00);\n      logPrint(\"[Camera] OV5640 IO drive 4x -> 1x (heat/power optimized)\");\n    } else {\n      logPrint(\"[Camera] OV2640 detected\");\n    }",
+    "tag": "OV5640 降温寄存器",
+    "line": 2178,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "    esp_err_t err = esp_camera_deinit();\n\n    if (err != ESP_OK) {\n      // 个别情况下第一次 deinit 会因帧缓冲未释放而失败，重试一次\n      logPrintf(\"[Camera] deinit failed: 0x%x, retry\", err);\n      delay(80);\n      err = esp_camera_deinit();\n    }",
+    "new": "    // 先让传感器进入\"软件掉电\"（0x3008 bit6）：XIAO Sense 板上摄像头是常电，\n    // 这是软件层面能拿到的最低功耗状态（下次 init 会自动复位并重新加载寄存器）。\n    sensor_t* sOff = esp_camera_sensor_get();\n    if (sOff && sOff->id.PID == OV5640_PID) {\n      sOff->set_reg(sOff, 0x3008, 0x40, 0x40);\n      logPrint(\"[Camera] OV5640 software power-down\");\n    }\n\n    esp_err_t err = esp_camera_deinit();\n\n    if (err != ESP_OK) {\n      // 个别情况下第一次 deinit 会因帧缓冲未释放而失败，重试一次\n      logPrintf(\"[Camera] deinit failed: 0x%x, retry\", err);\n      delay(80);\n      err = esp_camera_deinit();\n    }",
+    "tag": "关闭前软件掉电",
+    "line": 2202,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  esp_err_t err = esp_camera_deinit();\n  if (err != ESP_OK) {\n    logPrintf(\"[Camera] deinit returned %d (仍然断电)\", err);\n  }",
+    "new": "  // 传感器先进软件掉电，再反初始化（待机时功耗更低）\n  sensor_t* sOff = esp_camera_sensor_get();\n  if (sOff && sOff->id.PID == OV5640_PID) {\n    sOff->set_reg(sOff, 0x3008, 0x40, 0x40);\n    logPrint(\"[Camera] OV5640 software power-down\");\n  }\n\n  esp_err_t err = esp_camera_deinit();\n  if (err != ESP_OK) {\n    logPrintf(\"[Camera] deinit returned %d (仍然断电)\", err);\n  }",
+    "tag": "自动待机前软件掉电",
+    "line": 2230,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "// ---------- 摄像头电源控制 ----------\nconst int CAM_POWER_PIN = 4;    // D3 / GPIO4，外部摄像头电源控制\nconst int CAM_PWDN = CAM_POWER_PIN;  // 保留旧变量名，避免旧代码引用时报错",
+    "new": "// ---------- 摄像头电源控制：最终状态 = 不控制 ----------\n// 硬件：XIAO ESP32S3 Sense 扩展板上摄像头由 3V3 常电供电；\n//       官方引脚表里 GPIO4(D3) 只是普通用户脚；D3→摄像头 PWDN 的飞线已拆除。\n// 固件：不再保留 CAM_POWER_PIN / setCameraPower() / /camtest / /cam 电源字段。\n//       \"关闭摄像头\" = 传感器软件掉电(寄存器 0x3008 bit6) + esp_camera_deinit()，\n//       这是不切断供电时能达到的最低功耗状态（实测待机 0.12A / 推流 0.30A）。\n// 将来若要真正断电：在摄像头 3V3 上加 P-MOSFET 高侧开关，栅极接 D3\n//       （GPIO 只做控制、不给摄像头供电），并在此处恢复引脚控制；\n//       建议断电前先把 DVP/SCCB/XCLK 引脚设为输入，避免经 ESD 二极管寄电。",
+    "tag": "移除摄像头电源控制常量 A",
+    "line": 2257,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "// 当前硬件中：LOW=开启摄像头电源，HIGH=关闭摄像头电源。\n// 若后续电源开关模块为高电平开启，只需对调以下两个常量。\nconst int CAM_POWER_ON_LEVEL  = LOW;\nconst int CAM_POWER_OFF_LEVEL = HIGH;\n\nvoid setCameraPower(bool on) {\n  pinMode(CAM_POWER_PIN, OUTPUT);\n  digitalWrite(CAM_POWER_PIN, on ? CAM_POWER_ON_LEVEL : CAM_POWER_OFF_LEVEL);\n}\n\n",
+    "new": "",
+    "tag": "移除摄像头电源控制常量 B",
+    "line": 2273,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  // 关键修复：无论 deinit 是否成功都必须关掉摄像头电源，\n  // 否则 OV5640 会一直通电发热耗电（原实现把断电放在 deinit 成功分支里）。\n",
+    "new": "",
+    "tag": "清理待机路径里的断电注释",
+    "line": 2302,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "    logPrintf(\"[Camera] deinit still failed: 0x%x (仍然断电)\", err);",
+    "new": "    logPrintf(\"[Camera] deinit still failed: 0x%x\", err);",
+    "tag": "deinit 失败日志措辞",
+    "line": 2311,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "    logPrintf(\"[Camera] deinit returned %d (仍然断电)\", err);",
+    "new": "    logPrintf(\"[Camera] deinit returned %d\", err);",
+    "tag": "待机 deinit 日志措辞",
+    "line": 2317,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "//   /cam            查看 on / power_level / idle_ms / stream_clients 等",
+    "new": "//   /cam            查看 on / sensor_ok / idle_ms / stream_clients 等",
+    "tag": "/cam 注释更新",
+    "line": 2330,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "\n  // 摄像头电源开关验证（/camtest）\n  server.on(\"/camtest\", HTTP_GET, handleCamTest);",
+    "new": "",
+    "tag": "移除 /camtest 路由",
+    "line": 2343,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "config.pin_pwdn = -1;   // 应变传感版：摄像头电源由 D3/GPIO4 外部开关控制，不交给 esp_camera",
+    "new": "config.pin_pwdn = -1;   // 硬件上摄像头无 PWDN/电源控制脚（3V3 常电），不交给 esp_camera",
+    "tag": "pin_pwdn 注释更新",
+    "line": 2351,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": " *    摄像头外部电源 D3/GPIO4、板载 PDM 麦克风 GPIO41/42 —— 未做任何引脚改动；",
+    "new": " *    板载 PDM 麦克风 GPIO41/42 —— 未做任何引脚改动；\n *    注：原\"摄像头外部电源 D3/GPIO4\"控制已移除 —— 实测证明该脚与摄像头供电无关\n *        （推流中切换该脚帧率不变），摄像头为 3V3 常电，详见摄像头相关说明；",
+    "tag": "文件头注释更新",
+    "line": 2357,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  logPrint(\"[Camera] auto shutdown complete (camera power OFF)\");",
+    "new": "  logPrint(\"[Camera] auto shutdown complete (sensor power-down + deinit)\");",
+    "tag": "待机完成日志措辞",
+    "line": 2365,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "    logPrint(\"[Camera] camera powered off\");",
+    "new": "    logPrint(\"[Camera] camera stopped (sensor power-down + deinit)\");",
+    "tag": "关闭完成日志措辞",
+    "line": 2371,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "void handleCameraConfig() {",
+    "new": "// 前向声明：分辨率安全切换（定义在 cameraInitialized 之后）\nbool applyCameraFramesizeSafe(int fs);\n\nvoid handleCameraConfig() {",
+    "tag": "handleCameraConfig 前向声明",
+    "line": 2403,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  if (server.hasArg(\"framesize\")) {\n    int fs = constrain(server.arg(\"framesize\").toInt(), 0, 13);  // 最大支持到 UXGA\n    if (s->status.framesize != fs) {  // ✅ 仅当变化时才设置\n    s->set_framesize(s, (framesize_t)fs);\n    preferences.putInt(\"framesize\", fs);\n    char buf[64];\n    snprintf(buf, sizeof(buf), \"Framesize set to %s\", frameNames[fs]);\n    logPrint(buf);\n    }\n    updated = true;\n  }",
+    "new": "  // 仅记录请求，真正的切换放到 preferences.end() 之后执行（那时才停流 / 重配）\n  bool framesizeChangeRequested = false;\n  int  requestedFramesize = -1;\n\n  if (server.hasArg(\"framesize\")) {\n    int fs = constrain(server.arg(\"framesize\").toInt(), 0, 13);  // 最大支持到 UXGA\n    if (s->status.framesize != fs) {   // 仅当变化时才切换\n      requestedFramesize = fs;\n      framesizeChangeRequested = true;\n    }\n    updated = true;\n  }",
+    "tag": "handleCameraConfig framesize 分支",
+    "line": 2412,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "    preferences.end();\n\n  if (!updated) {",
+    "new": "    preferences.end();\n\n  // 分辨率切换必须在 MJPEG 流停止后执行：\n  // 拉流过程中重配帧缓冲会让 esp_camera_fb_get() 卡死，表现为画面冻结、刷新网页也没用。\n  if (framesizeChangeRequested) {\n    if (!applyCameraFramesizeSafe(requestedFramesize)) {\n      server.send(409, \"text/plain\", \"FRAMESIZE_SWITCH_FAILED\");\n      return;\n    }\n  }\n\n  if (!updated) {",
+    "tag": "handleCameraConfig 切换调用",
+    "line": 2414,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "bool cameraInitialized = false;\n",
+    "new": "bool cameraInitialized = false;\n\n// 切换摄像头分辨率：\n// 1) 先让 /stream 处理函数退出并断开现有 MJPEG 会话；\n// 2) 再应用新分辨率（失败则整颗摄像头重建，初始化时会读取刚写入 NVS 的分辨率）；\n// 3) 清空 JPEG 缓存，避免旧分辨率的帧继续发给新连接；\n// 4) 放行新的流连接。\n// 录像过程中拒绝切换，避免 deinit 破坏正在写入的 AVI。\nbool applyCameraFramesizeSafe(int fs) {\n  const char *names[] = {\n    \"96x96\", \"QQVGA (160x120)\", \"QCIF (176x144)\", \"HQVGA (240x176)\",\n    \"240x240\", \"QVGA (320x240)\", \"CIF (400x296)\", \"HVGA (480x320)\",\n    \"VGA (640x480)\", \"SVGA (800x600)\", \"XGA (1024x768)\", \"HD (1280x720)\",\n    \"SXGA (1280x1024)\", \"UXGA (1600x1200)\"\n  };\n\n  fs = constrain(fs, 0, 13);\n\n  if (videoRecording) {\n    logPrint(\"[CAMERA] recording in progress, framesize switch rejected\");\n    return false;\n  }\n\n  logPrintf(\"[CAMERA] switching framesize -> %s (stream paused)\", names[fs]);\n\n  // 1) 断开 MJPEG 会话并等待流处理函数退出\n  //    注意：这里只是\"最多等这么久\"——循环内部会主动关闭流 socket，\n  //    正常情况下客户端计数几十毫秒内就归零并立即返回，不会真的等满。\n  streamStopRequested = true;\n  closeActiveStreamConnection();\n  waitForStreamClientsToExit(800);\n\n  // 2) 应用新分辨率\n  sensor_t *sensor = esp_camera_sensor_get();\n  bool ok = false;\n\n  if (sensor) {\n    ok = (sensor->set_framesize(sensor, (framesize_t)fs) == 0);\n  }\n\n  if (!ok) {\n    logPrint(\"[CAMERA] set_framesize failed, reinit camera\");\n    esp_camera_deinit();\n    cameraInitialized = false;\n    ov5640AfReady = false;\n    ov5640AfTriedInit = false;\n    delay(120);\n\n    if (initCamera()) {\n      cameraOn = true;\n      cameraInitialized = true;\n      ok = true;\n    } else {\n      cameraOn = false;\n      streamStopRequested = true;\n      setCameraPower(false);\n      logPrint(\"[CAMERA] reinit failed\");\n      return false;\n    }\n  }\n\n  // 3) 清空 JPEG 缓存\n  if (jpegMutex) xSemaphoreTake(jpegMutex, portMAX_DELAY);\n  latestJpegSize = 0;\n  latestJpegMs = 0;\n  if (jpegMutex) xSemaphoreGive(jpegMutex);\n\n  // 4) 放行新的流连接\n  streamStopRequested = false;\n\n  logPrintf(\"[CAMERA] framesize switched to %s\", names[fs]);\n  return true;\n}\n",
+    "tag": "applyCameraFramesizeSafe 定义",
+    "line": 2433,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "// 录像调试开关：1开启逐帧日志，0关闭（推荐最终版本）\n#define VIDEO_DEBUG 0",
+    "new": "// 录像调试开关：1开启逐帧日志，0关闭（推荐最终版本）\n#define VIDEO_DEBUG 0\n\n// 录像取帧兜底：JPEG 缓存超过该毫秒数仍未刷新，说明当前没有 MJPEG 客户端在拉流，\n// 此时录像任务改为自己 esp_camera_fb_get() 抓帧，保证\"没人看视频也能正常录像\"。\n#define VIDEO_JPEG_CACHE_MAX_AGE_MS 500",
+    "tag": "VIDEO_JPEG_CACHE_MAX_AGE_MS",
+    "line": 2513,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "uint8_t *latestJpegBuffer = NULL;\nsize_t latestJpegSize = 0;",
+    "new": "uint8_t *latestJpegBuffer = NULL;\nsize_t latestJpegSize = 0;\n// JPEG 缓存更新时刻：录像任务据此判断缓存是否新鲜（不新鲜则自己抓帧兜底）\nvolatile uint32_t latestJpegMs = 0;\nbool videoDirectGrabNotified = false;   // 每次录像只提示一次直抓帧信息",
+    "tag": "latestJpegMs 声明",
+    "line": 2525,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  memcpy(latestJpegBuffer, fb->buf, fb->len);\n  latestJpegSize = fb->len;",
+    "new": "  memcpy(latestJpegBuffer, fb->buf, fb->len);\n  latestJpegSize = fb->len;\n  latestJpegMs = millis();",
+    "tag": "updateLatestJpegBuffer 时间戳",
+    "line": 2536,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  videoStartMs = millis();\n  videoLastFrameMs = 0;",
+    "new": "  videoStartMs = millis();\n  videoLastFrameMs = 0;\n  videoDirectGrabNotified = false;",
+    "tag": "Video_StartRecording 复位提示标志",
+    "line": 2545,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  if (latestJpegBuffer && latestJpegSize > 0) {\n    jpegSize = latestJpegSize;\n    jpeg = (uint8_t *)ps_malloc(jpegSize);\n    if (jpeg) {\n      memcpy(jpeg, latestJpegBuffer, jpegSize);\n    }\n  }\n\n  if (jpegMutex) {\n    xSemaphoreGive(jpegMutex);\n  }\n\n  if (!jpeg || jpegSize == 0) {\n    logPrint(\"[VIDEO] no jpeg frame\");\n    if (jpeg) free(jpeg);\n    return;\n  }",
+    "new": "  // 缓存新鲜度判断：超过 VIDEO_JPEG_CACHE_MAX_AGE_MS 未更新，说明没有流客户端在拉流。\n  bool cacheFresh = false;\n\n  if (latestJpegBuffer && latestJpegSize > 0) {\n    uint32_t jpegAge = latestJpegMs ? (millis() - latestJpegMs) : 0xFFFFFFFFUL;\n\n    if (jpegAge <= VIDEO_JPEG_CACHE_MAX_AGE_MS) {\n      cacheFresh = true;\n      jpegSize = latestJpegSize;\n      jpeg = (uint8_t *)ps_malloc(jpegSize);\n      if (jpeg) {\n        memcpy(jpeg, latestJpegBuffer, jpegSize);\n      }\n    }\n  }\n\n  if (jpegMutex) {\n    xSemaphoreGive(jpegMutex);\n  }\n\n  // 兜底：没有 MJPEG 客户端时缓存不会刷新，这里由录像任务自己抓一帧。\n  // 摄像头 fb_count=2，与 stream_handler / 拍照共用帧缓冲是既有用法，不会互相抢帧。\n  if (!cacheFresh) {\n    camera_fb_t *fb = esp_camera_fb_get();\n\n    if (fb) {\n      jpegSize = fb->len;\n      jpeg = (uint8_t *)ps_malloc(jpegSize);\n      if (jpeg) {\n        memcpy(jpeg, fb->buf, jpegSize);\n      }\n      esp_camera_fb_return(fb);\n\n      if (!videoDirectGrabNotified) {\n        videoDirectGrabNotified = true;\n        logPrint(\"[VIDEO] no stream client, grabbing frames directly\");\n      }\n    }\n  }\n\n  if (!jpeg || jpegSize == 0) {\n    logPrint(\"[VIDEO] no jpeg frame\");\n    if (jpeg) free(jpeg);\n    return;\n  }",
+    "tag": "录像取帧兜底",
+    "line": 2554,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "// 录像过程中拒绝切换，避免 deinit 破坏正在写入的 AVI。\nbool applyCameraFramesizeSafe(int fs) {",
+    "new": "// 录像过程中拒绝切换，避免 deinit 破坏正在写入的 AVI。\nbool applyCameraFramesizeSafe(int fs) {\n  uint32_t switchStartMs = millis();",
+    "tag": "切换耗时计时起点",
+    "line": 2628,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "                  \",\\\"framesize\\\":\" + String(framesize) +\"}\";",
+    "new": "                  \",\\\"framesize\\\":\" + String(framesize) +\n                  \",\\\"streamfps\\\":\" + String(cameraStreamFpsCap) +\"}\";",
+    "tag": "推流上限写进状态 JSON",
+    "line": 2637,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  while (!streamStopRequested && cameraOn) {\n\n    fb = esp_camera_fb_get();",
+    "new": "  while (!streamStopRequested && cameraOn) {\n\n    uint32_t streamFrameStartMs = millis();\n\n    fb = esp_camera_fb_get();",
+    "tag": "推流帧起点计时",
+    "line": 2644,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "    if (res != ESP_OK) {\n      break;\n    }\n  }",
+    "new": "    if (res != ESP_OK) {\n      break;\n    }\n\n    // 推流帧率上限（0=不限速）：限制 WiFi 持续发射占空比，降低平均功耗与发热\n    if (cameraStreamFpsCap > 0) {\n      uint32_t minInterval = 1000UL / (uint32_t)cameraStreamFpsCap;\n      uint32_t spent = millis() - streamFrameStartMs;\n\n      if (spent < minInterval) {\n        vTaskDelay(pdMS_TO_TICKS(minInterval - spent));\n      }\n    }\n  }",
+    "tag": "推流限速",
+    "line": 2656,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "void Video_LoadConfig() {",
+    "new": "// ====================== 无线/功耗配置接口 ======================\n// /radio          查看当前发射功率与推流上限\n// /radio?tx=11    设置 WiFi 发射功率（2~20 dBm），存 NVS\nvoid handleRadioConfig() {\n  bool changed = false;\n\n  if (server.hasArg(\"tx\")) {\n    int dbm = constrain(server.arg(\"tx\").toInt(), 2, 20);\n    wifiTxPowerDbm = dbm;\n    WiFi.setTxPower((wifi_power_t)(dbm * 4));   // wifi_power_t 数值单位是 0.25dBm\n    preferences.begin(\"cam\", false);\n    preferences.putInt(\"txdbm\", dbm);\n    preferences.end();\n    changed = true;\n    logPrintf(\"[RADIO] tx power = %d dBm\", dbm);\n  }\n\n  String json = \"{\";\n  json += \"\\\"ok\\\":true,\";\n  json += \"\\\"tx_dbm\\\":\" + String(wifiTxPowerDbm) + \",\";\n  json += \"\\\"stream_fps_cap\\\":\" + String(cameraStreamFpsCap) + \",\";\n  json += \"\\\"changed\\\":\" + String(changed ? \"true\" : \"false\");\n  json += \"}\";\n\n  server.send(200, \"application/json\", json);\n}\n\n\nvoid Video_LoadConfig() {",
+    "tag": "无线配置接口",
+    "line": 2678,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  preferences.begin(\"cam\", true);\n  cameraIdleTimeoutMs = (uint32_t)constrain(preferences.getInt(\"idle\", 20), 0, 3600) * 1000UL;\n  preferences.end();",
+    "new": "  preferences.begin(\"cam\", true);\n  cameraIdleTimeoutMs = (uint32_t)constrain(preferences.getInt(\"idle\", 20), 0, 3600) * 1000UL;\n  wifiTxPowerDbm = constrain(preferences.getInt(\"txdbm\", 20), 2, 20);\n  cameraStreamFpsCap = constrain(preferences.getInt(\"streamfps\", 0), 0, 30);\n  preferences.end();\n\n  // 应用 WiFi 发射功率（降低可减少发热与峰值电流）\n  WiFi.setTxPower((wifi_power_t)(wifiTxPowerDbm * 4));\n  logPrintf(\"[RADIO] tx power = %d dBm, stream fps cap = %d\",\n            wifiTxPowerDbm, cameraStreamFpsCap);",
+    "tag": "开机载入无线功耗配置",
+    "line": 2712,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  server.on(\"/power\", handlePower);",
+    "new": "  server.on(\"/power\", handlePower);\n  server.on(\"/radio\", HTTP_GET, handleRadioConfig);",
+    "tag": "注册 /radio 路由",
+    "line": 2729,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "int DEFAULT_VIDEO_FPS = 5;",
+    "new": "// ===== 无线与功耗配置（默认值都优先保性能：不牺牲帧率与清晰度）=====\n// WiFi 发射功率（dBm）：默认 20 = 维持现状；降低可减少发热，但会缩短覆盖距离。\nint wifiTxPowerDbm = 20;\n// MJPEG 推流帧率上限：0 = 不限速（默认，保持帧率）；限速可降低持续发射功耗。\nint cameraStreamFpsCap = 0;\n\nint DEFAULT_VIDEO_FPS = 5;",
+    "tag": "无线功耗变量",
+    "line": 2737,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  if (server.hasArg(\"quality\")) {\n    int q = constrain(server.arg(\"quality\").toInt(), 0, 63);",
+    "new": "  if (server.hasArg(\"streamfps\")) {\n    cameraStreamFpsCap = constrain(server.arg(\"streamfps\").toInt(), 0, 30);\n    preferences.putInt(\"streamfps\", cameraStreamFpsCap);\n    updated = true;\n    logPrintf(\"[CAMERA] stream fps cap = %d (0=unlimited)\", cameraStreamFpsCap);\n  }\n\n  if (server.hasArg(\"quality\")) {\n    int q = constrain(server.arg(\"quality\").toInt(), 0, 63);",
+    "tag": "推流帧率上限参数",
+    "line": 2749,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "volatile bool photoRequest = false;\nString lastPhotoPath = \"\";\nsize_t lastPhotoSize = 0;\nvolatile bool photoDoneEventPending = false;",
+    "new": "volatile bool photoRequest = false;\nString lastPhotoPath = \"\";\nsize_t lastPhotoSize = 0;\nvolatile bool photoDoneEventPending = false;\n\n// 拍照进行中 / 本次是否高清拍照。\n// 原实现里 /photo/status 的 done 只看 lastPhotoSize>0 且拍完不清零，\n// 导致\"第二次拍照立刻返回上一张的结果\"（连拍时看到的是旧文件名/旧大小）。\nvolatile bool photoInProgress = false;\nvolatile bool photoHighQuality = false;\nuint32_t photoStartMs = 0;          // 本次拍照开始时刻（仅用于耗时日志）",
+    "tag": "拍照状态标志",
+    "line": 2767,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  photoRequest = true;\n  server.send(202, \"application/json\", \"{\\\"ok\\\":true,\\\"status\\\":\\\"capturing\\\"}\");",
+    "new": "  if (photoInProgress) {\n    server.send(409, \"text/plain\", \"PHOTO_BUSY\");\n    return;\n  }\n\n  // 每次请求都重置结果，避免 /photo/status 立刻返回上一张的信息\n  lastPhotoSize = 0;\n  lastPhotoPath = \"\";\n  photoHighQuality = (server.hasArg(\"hq\") && server.arg(\"hq\").toInt() != 0);\n  photoInProgress = true;\n  photoRequest = true;\n  server.send(202, \"application/json\", \"{\\\"ok\\\":true,\\\"status\\\":\\\"capturing\\\",\\\"hq\\\":\" +\n               String(photoHighQuality ? \"true\" : \"false\") + \"}\");",
+    "tag": "拍照请求重置状态",
+    "line": 2786,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  json += \"\\\"done\\\":\";\n  json += (lastPhotoSize > 0 ? \"true\" : \"false\");",
+    "new": "  json += \"\\\"busy\\\":\";\n  json += (photoInProgress ? \"true\" : \"false\");\n  json += \",\\\"hq\\\":\";\n  json += (photoHighQuality ? \"true\" : \"false\");\n  json += \",\\\"done\\\":\";\n  json += ((!photoInProgress && lastPhotoSize > 0) ? \"true\" : \"false\");",
+    "tag": "拍照状态回包修正",
+    "line": 2805,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "      if (sdReady && cameraOn && !videoRecording) {\n        sensor_t *photoSensor = esp_camera_sensor_get();\n        if (photoSensor) {\n          // 普通拍照：保持当前网页设置的分辨率和JPEG质量\n          // 不再强制切换UXGA，避免影响视频流和录像参数。\n\n        camera_fb_t *fb = esp_camera_fb_get();\n        if (fb) {\n          String path = makeFileName(\"/photos\", \"P\", \"jpg\");\n          if (saveJpegFrameToFile(path, fb)) {\n            File check = SD.open(path, FILE_READ);\n            size_t realSize = check ? check.size() : fb->len;\n            if (check) check.close();\n            lastPhotoPath = path;\n            lastPhotoSize = realSize;\n            photoDoneEventPending = true;\n            logPrintf(\"[PHOTO] saved: %s, size=%u bytes\",\n                      path.c_str(),\n                      (unsigned int)realSize);\n          } else {\n            logPrintf(\"[PHOTO] save failed: %s\", path.c_str());\n          }\n          esp_camera_fb_return(fb);\n        }\n      }\n    }\n    }",
+    "new": "      if (sdReady && cameraOn && !videoRecording) {\n        bool hqShot = photoHighQuality;\n        int  savedFramesize = -1;\n        int  savedQuality = -1;\n\n        photoStartMs = millis();\n\n        sensor_t *photoSensor = esp_camera_sensor_get();\n        if (photoSensor) {\n          // 拍照前先对焦：放在切换分辨率之前 —— 此时 AF 已就绪，最省时间；\n          // 镜头位置不随分辨率变化，切换后依然有效。\n          if (ov5640AfReady && OV5640_StartSingleFocus()) {\n            OV5640_WaitAndLockAfterSingleFocus(900);\n          }\n\n          // 普通拍照：保持当前网页设置的分辨率和 JPEG 质量。\n          // 高清拍照(hq=1)：临时切到 UXGA + 质量 5，拍完还原（实测切换仅 0.1~0.2s）。\n          if (hqShot) {\n            savedFramesize = photoSensor->status.framesize;\n            savedQuality = photoSensor->status.quality;\n\n            logPrintf(\"[PHOTO] HQ mode: framesize %d -> UXGA, quality %d -> 5\",\n                      savedFramesize, savedQuality);\n\n            if (!applyCameraFramesizeSafe(FRAMESIZE_UXGA)) {\n              logPrint(\"[PHOTO] HQ framesize switch failed, fallback to current settings\");\n              hqShot = false;\n            } else {\n              photoSensor = esp_camera_sensor_get();\n              if (photoSensor) {\n                photoSensor->set_quality(photoSensor, 5);\n                delay(150);   // 等新分辨率/质量下的第一帧\n              }\n            }\n          }\n\n          camera_fb_t *fb = esp_camera_fb_get();\n          if (fb) {\n            String path = makeFileName(\"/photos\", \"P\", \"jpg\");\n            if (saveJpegFrameToFile(path, fb)) {\n              File check = SD.open(path, FILE_READ);\n              size_t realSize = check ? check.size() : fb->len;\n              if (check) check.close();\n              lastPhotoPath = path;\n              lastPhotoSize = realSize;\n              photoDoneEventPending = true;\n              logPrintf(\"[PHOTO] saved: %s, size=%u bytes (framesize=%d quality=%d)\",\n                        path.c_str(),\n                        (unsigned int)realSize,\n                        photoSensor ? photoSensor->status.framesize : -1,\n                        photoSensor ? photoSensor->status.quality : -1);\n            } else {\n              logPrintf(\"[PHOTO] save failed: %s\", path.c_str());\n            }\n            esp_camera_fb_return(fb);\n          }\n\n          // 高清拍照后还原原分辨率与质量\n          if (hqShot && savedFramesize >= 0) {\n            sensor_t *restoreSensor = esp_camera_sensor_get();\n            if (restoreSensor && savedQuality >= 0) {\n              restoreSensor->set_quality(restoreSensor, savedQuality);\n            }\n            applyCameraFramesizeSafe(savedFramesize);\n            logPrintf(\"[PHOTO] restored framesize=%d quality=%d\", savedFramesize, savedQuality);\n          }\n        }\n      }\n\n      logPrintf(\"[PHOTO] total %lums\", millis() - photoStartMs);\n\n      photoInProgress = false;\n      photoHighQuality = false;\n    }",
+    "tag": "拍照流程：高清 + 对焦 + 还原",
+    "line": 2817,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "bool videoHasAudio = false;\nuint32_t audioBytesWritten = 0;",
+    "new": "bool videoHasAudio = false;\n\n// 音轨开关：高帧率录像时关掉音轨，省下约 32KB/s 的 SD 带宽与每 ~15ms 一次写。\n// 可用 /video/config?audio=0|1 切换，存 NVS。\nbool videoAudioEnabled = true;\n\nuint32_t audioBytesWritten = 0;",
+    "tag": "音轨开关变量",
+    "line": 2926,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  DEFAULT_VIDEO_FPS = preferences.getInt(\"fps\", 5);\n  DEFAULT_VIDEO_SECONDS = preferences.getInt(\"seconds\", 10);\n\n  preferences.end();",
+    "new": "  DEFAULT_VIDEO_FPS = preferences.getInt(\"fps\", 5);\n  DEFAULT_VIDEO_SECONDS = preferences.getInt(\"seconds\", 10);\n  videoAudioEnabled = preferences.getBool(\"audio\", true);\n\n  preferences.end();",
+    "tag": "载入音轨开关",
+    "line": 2939,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "void Video_SaveConfig(int fps, int seconds) {\n  fps = constrain(fps, 1, 60);\n  seconds = constrain(seconds, 1, 300);\n\n  DEFAULT_VIDEO_FPS = fps;\n  DEFAULT_VIDEO_SECONDS = seconds;\n\n  preferences.begin(\"video\", false);\n  preferences.putInt(\"fps\", DEFAULT_VIDEO_FPS);\n  preferences.putInt(\"seconds\", DEFAULT_VIDEO_SECONDS);\n  preferences.end();",
+    "new": "void Video_SaveConfig(int fps, int seconds) {\n  fps = constrain(fps, 1, 60);\n  seconds = constrain(seconds, 1, 300);\n\n  DEFAULT_VIDEO_FPS = fps;\n  DEFAULT_VIDEO_SECONDS = seconds;\n\n  preferences.begin(\"video\", false);\n  preferences.putInt(\"fps\", DEFAULT_VIDEO_FPS);\n  preferences.putInt(\"seconds\", DEFAULT_VIDEO_SECONDS);\n  preferences.putBool(\"audio\", videoAudioEnabled);\n  preferences.end();",
+    "tag": "保存音轨开关",
+    "line": 2952,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  if (server.hasArg(\"seconds\")) {\n    seconds = constrain(server.arg(\"seconds\").toInt(), 1, 300);\n    changed = true;\n  }\n\n  if (changed) {\n    Video_SaveConfig(fps, seconds);\n  }\n\n  String json = \"{\";\n  json += \"\\\"ok\\\":true,\";\n  json += \"\\\"fps\\\":\" + String(DEFAULT_VIDEO_FPS) + \",\";\n  json += \"\\\"seconds\\\":\" + String(DEFAULT_VIDEO_SECONDS);\n  json += \"}\";",
+    "new": "  if (server.hasArg(\"seconds\")) {\n    seconds = constrain(server.arg(\"seconds\").toInt(), 1, 300);\n    changed = true;\n  }\n\n  if (server.hasArg(\"audio\")) {\n    videoAudioEnabled = (server.arg(\"audio\").toInt() != 0);\n    changed = true;\n  }\n\n  if (changed) {\n    Video_SaveConfig(fps, seconds);\n  }\n\n  String json = \"{\";\n  json += \"\\\"ok\\\":true,\";\n  json += \"\\\"fps\\\":\" + String(DEFAULT_VIDEO_FPS) + \",\";\n  json += \"\\\"seconds\\\":\" + String(DEFAULT_VIDEO_SECONDS) + \",\";\n  json += \"\\\"audio\\\":\" + String(videoAudioEnabled ? \"true\" : \"false\");\n  json += \"}\";",
+    "tag": "音轨开关接口",
+    "line": 2979,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  static uint8_t audioCounter = 0;\n\n  audioCounter++;\n\n  if(audioCounter >= 3)\n  {\n      audioCounter = 0;\n\n      if (!Audio_UpdateRecording()) {\n          Video_StopRecording(\"audio write failed\");\n          return;\n      }\n  }",
+    "new": "  static uint8_t audioCounter = 0;\n\n  // 音轨开关：关闭时不写 PCM，SD 带宽全部留给视频帧（可提升帧率）\n  if (videoAudioEnabled) {\n    audioCounter++;\n\n    if(audioCounter >= 3)\n    {\n        audioCounter = 0;\n\n        if (!Audio_UpdateRecording()) {\n            Video_StopRecording(\"audio write failed\");\n            return;\n        }\n    }\n  }",
+    "tag": "录像音轨门控",
+    "line": 3017,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "void Video_UpdateRecording() {\n  if (!videoRecording) return;",
+    "new": "// 录像帧缓冲：预分配后复用，避免每帧 ps_malloc + memcpy 的开销与 PSRAM 碎片。\n// 只有遇到更大的帧（例如中途切换分辨率）才重新分配。\nstatic uint8_t *videoFrameBuffer = nullptr;\nstatic size_t   videoFrameBufferCap = 0;\n\nstatic uint8_t *videoFrameBufferAcquire(size_t need) {\n  if (need == 0) {\n    return nullptr;\n  }\n\n  if (videoFrameBufferCap < need) {\n    uint8_t *nb = (uint8_t *)ps_malloc(need);\n\n    if (!nb) {\n      return nullptr;      // 分配失败：保留原缓冲，本帧丢弃\n    }\n\n    if (videoFrameBuffer) {\n      free(videoFrameBuffer);\n    }\n\n    videoFrameBuffer = nb;\n    videoFrameBufferCap = need;\n  }\n\n  return videoFrameBuffer;\n}\n\nvoid Video_UpdateRecording() {\n  if (!videoRecording) return;",
+    "tag": "录像帧缓冲复用",
+    "line": 3050,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "      jpegSize = latestJpegSize;\n      jpeg = (uint8_t *)ps_malloc(jpegSize);\n      if (jpeg) {\n        memcpy(jpeg, latestJpegBuffer, jpegSize);\n      }",
+    "new": "      jpegSize = latestJpegSize;\n      jpeg = videoFrameBufferAcquire(jpegSize);\n      if (jpeg) {\n        memcpy(jpeg, latestJpegBuffer, jpegSize);\n      }",
+    "tag": "录像缓存路径复用缓冲",
+    "line": 3086,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "      jpegSize = fb->len;\n      jpeg = (uint8_t *)ps_malloc(jpegSize);\n      if (jpeg) {\n        memcpy(jpeg, fb->buf, jpegSize);\n      }",
+    "new": "      jpegSize = fb->len;\n      jpeg = videoFrameBufferAcquire(jpegSize);\n      if (jpeg) {\n        memcpy(jpeg, fb->buf, jpegSize);\n      }",
+    "tag": "录像直抓路径复用缓冲",
+    "line": 3100,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  if (!jpeg || jpegSize == 0) {\n    logPrint(\"[VIDEO] no jpeg frame\");\n    if (jpeg) free(jpeg);\n    return;\n  }",
+    "new": "  if (!jpeg || jpegSize == 0) {\n    logPrint(\"[VIDEO] no jpeg frame\");\n    return;      // 缓冲是复用的静态区，不能 free\n  }",
+    "tag": "录像错误路径不再释放缓冲",
+    "line": 3114,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  free(jpeg);\n\n  if (ok) {",
+    "new": "  // 注意：jpeg 指向复用的静态缓冲，不在这里 free\n\n  if (ok) {",
+    "tag": "录像写完后不释放复用缓冲",
+    "line": 3127,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "    logPrint(\"[Camera] power off requested\");",
+    "new": "    logPrint(\"[Camera] camera off requested\");",
+    "tag": "关闭请求日志措辞",
+    "line": 3138,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "    if (s->status.framesize != fs) {   // 仅当变化时才切换\n      requestedFramesize = fs;\n      framesizeChangeRequested = true;\n    }",
+    "new": "    if (s->status.framesize != fs) {   // 仅当变化时才切换\n      requestedFramesize = fs;\n      framesizeChangeRequested = true;\n      preferences.putInt(\"framesize\", fs);   // 持久化：重建 / 重启后仍然生效\n    }",
+    "tag": "framesize 写入 NVS",
+    "line": 3152,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  if (sensor) {\n    ok = (sensor->set_framesize(sensor, (framesize_t)fs) == 0);\n  }\n\n  if (!ok) {\n    logPrint(\"[CAMERA] set_framesize failed, reinit camera\");\n    esp_camera_deinit();",
+    "new": "  // SXGA/UXGA 需要 fb_count=1，跨越这个边界时必须整颗重建：\n  // 只调 set_framesize 会让帧缓冲尺寸与传感器输出不匹配，\n  // esp_camera_fb_get() 永远拿不到帧（表现为切到 UXGA 后画面/拍照都没有数据）。\n  int curFs = sensor ? sensor->status.framesize : -1;\n  bool needRebuild = (sensor == nullptr) || ((curFs >= 12) != (fs >= 12));\n\n  if (!needRebuild) {\n    ok = (sensor->set_framesize(sensor, (framesize_t)fs) == 0);\n  }\n\n  if (!ok || needRebuild) {\n    logPrintf(\"[CAMERA] rebuilding camera for framesize %d\", fs);\n\n    // 重建前把目标分辨率写进 NVS：initCamera() 会读取它并据此选择 fb_count\n    preferences.begin(\"camera\", false);\n    preferences.putInt(\"framesize\", fs);\n    preferences.end();\n\n    esp_camera_deinit();",
+    "tag": "跨 fb_count 边界强制重建",
+    "line": 3165,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "            } else {\n              photoSensor = esp_camera_sensor_get();\n              if (photoSensor) {\n                photoSensor->set_quality(photoSensor, 5);\n                delay(150);   // 等新分辨率/质量下的第一帧\n              }\n            }",
+    "new": "            } else {\n              photoSensor = esp_camera_sensor_get();\n              if (photoSensor) {\n                photoSensor->set_quality(photoSensor, 5);\n                delay(150);   // 等新分辨率/质量下的第一帧\n              }\n            }",
+    "tag": "高清切换后补 AF 初始化",
+    "line": 3195,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "// 最近一次分辨率切换的实际耗时（毫秒），由 /camera/config 回报给前端，",
+    "new": "// 重建摄像头时的目标分辨率（>=0 时优先于 NVS 值使用）。\n// 用变量而不是 NVS 传递：Preferences 是全局单例，可能与网页任务抢用而写失败。\nint cameraFramesizeOverride = -1;\n\n// 最近一次分辨率切换的实际耗时（毫秒），由 /camera/config 回报给前端，",
+    "tag": "分辨率 override 变量",
+    "line": 3220,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  int quality = preferences.getInt(\"quality\", 10);\n  int framesize = preferences.getInt(\"framesize\", 8);\n  preferences.end();\n\n  // 设置 fb_count：高分辨率用 1，否则用 2",
+    "new": "  int quality = preferences.getInt(\"quality\", 10);\n  int framesize = (cameraFramesizeOverride >= 0)\n                    ? cameraFramesizeOverride\n                    : preferences.getInt(\"framesize\", 8);\n  preferences.end();\n\n  // 设置 fb_count：高分辨率用 1，否则用 2",
+    "tag": "initCamera 支持 override",
+    "line": 3230,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "    // 重建前把目标分辨率写进 NVS：initCamera() 会读取它并据此选择 fb_count\n    preferences.begin(\"camera\", false);\n    preferences.putInt(\"framesize\", fs);\n    preferences.end();\n\n    esp_camera_deinit();",
+    "new": "    // 重建前把目标分辨率写进 NVS（持久化，供网页显示），\n    // 但真正传给 initCamera() 的是 override 变量，避免 Preferences 抢用导致写失败。\n    preferences.begin(\"camera\", false);\n    preferences.putInt(\"framesize\", fs);\n    preferences.end();\n\n    cameraFramesizeOverride = fs;\n\n    esp_camera_deinit();",
+    "tag": "重建使用 override",
+    "line": 3246,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  logPrintf(\"[CAMERA] framesize switched to %s\", names[fs]);\n  return true;",
+    "new": "  cameraFramesizeOverride = -1;   // 重建用完即清，后续 init 仍以 NVS 为准\n\n  lastFramesizeSwitchMs = millis() - switchStartMs;\n  logPrintf(\"[CAMERA] framesize switched to %s (%lums)\", names[fs],\n            (unsigned long)lastFramesizeSwitchMs);\n  return true;",
+    "tag": "重建后清理 override + 记录切换耗时",
+    "line": 3265,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "              if (photoSensor) {\n                photoSensor->set_quality(photoSensor, 5);\n                delay(150);   // 等新分辨率/质量下的第一帧\n              }\n            }",
+    "new": "              if (photoSensor) {\n                photoSensor->set_quality(photoSensor, 5);\n              }\n\n              // 重建后传感器需要时间产出首帧，UXGA 更慢；等一会儿再去抓，\n              // 否则 esp_camera_fb_get() 会返回 NULL（高清拍照\"拍空\"就是这个原因）。\n              delay(400);\n            }",
+    "tag": "高清切换后多等一会",
+    "line": 3277,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "          camera_fb_t *fb = esp_camera_fb_get();\n          if (fb) {\n            String path = makeFileName(\"/photos\", \"P\", \"jpg\");",
+    "new": "          // 抓帧重试：切换分辨率/重建之后前几帧可能还没准备好\n          camera_fb_t *fb = nullptr;\n\n          for (int attempt = 0; attempt < 6 && !fb; attempt++) {\n            if (attempt > 0) {\n              delay(250);\n            }\n            fb = esp_camera_fb_get();\n          }\n\n          if (!fb) {\n            logPrint(\"[PHOTO] no frame from camera (retries exhausted)\");\n          }\n\n          if (fb) {\n            String path = makeFileName(\"/photos\", \"P\", \"jpg\");",
+    "tag": "抓帧重试",
+    "line": 3294,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  if (framesizeChangeRequested) {\n    if (!applyCameraFramesizeSafe(requestedFramesize)) {\n      server.send(409, \"text/plain\", \"FRAMESIZE_SWITCH_FAILED\");\n      return;\n    }\n  }",
+    "new": "  bool didSwitchFramesize = false;\n\n  if (framesizeChangeRequested) {\n    if (!applyCameraFramesizeSafe(requestedFramesize)) {\n      server.send(409, \"text/plain\", \"FRAMESIZE_SWITCH_FAILED\");\n      return;\n    }\n    didSwitchFramesize = true;\n  }",
+    "tag": "标记发生过切换",
+    "line": 3318,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  server.send(200, \"text/plain\", \"OK\");\n}\n\nbool cameraInitialized = false;",
+    "new": "  if (didSwitchFramesize) {\n    // 把实际切换耗时回报给前端：前端据此决定视频流何时重连（取代固定盲等）\n    char buf[80];\n    snprintf(buf, sizeof(buf), \"OK framesize=%d switch_ms=%lu\",\n             requestedFramesize, (unsigned long)lastFramesizeSwitchMs);\n    server.send(200, \"text/plain\", buf);\n    return;\n  }\n\n  server.send(200, \"text/plain\", \"OK\");\n}\n\nbool cameraInitialized = false;",
+    "tag": "响应里回报切换耗时",
+    "line": 3337,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  config.jpeg_quality = quality;\n  config.frame_size = (framesize_t)framesize;\n  config.fb_count = (framesize >= 12) ? 1 : 2;",
+    "new": "  config.jpeg_quality = quality;\n  config.frame_size = (framesize_t)framesize;\n  config.fb_count = (framesize >= 12) ? 1 : 2;\n\n  // UXGA/SXGA 数据率最高：XCLK 降到 10MHz 给 DVP 采样留最大余量。\n  // 高分辨率下若出现竖向彩条 / 雪花，说明采样余量不足（信号完整性问题）；\n  // 代价是 UXGA 帧率随之下降（拍照不受影响，推流约 3~4fps）。\n  config.xclk_freq_hz = (framesize >= 12) ? 10000000 : 20000000;",
+    "tag": "高分辨率降低 XCLK",
+    "line": 3367,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "      // OV5640 降温：把 IO 驱动能力从 4x(默认) 降到 1x（寄存器 0x302C 的 bit[7:6]）。\n      // Seeed 官方实测：长时间推流时芯片温度 70°C+ → 约 54°C，动态功耗同步下降。\n      // 注意：只对 OV5640 有效，OV2640 没有该寄存器。\n      s->set_reg(s, 0x302C, 0xC0, 0x00);\n      logPrint(\"[Camera] OV5640 IO drive 4x -> 1x (heat/power optimized)\");",
+    "new": "      // OV5640 IO 驱动能力（寄存器 0x302C 的 bit[7:6]）：1x 降温、4x 保信号质量。\n      //  - ≤HD：数据率低，用 1x。Seeed 官方实测长时间推流芯片温度 70°C+ → 约 54°C；\n      //  - ≥SXGA：数据率最高，1x 会导致 DVP 信号完整性不足（画面出现竖向彩条/雪花），\n      //            必须用回 4x。\n      // 注意：只对 OV5640 有效，OV2640 没有该寄存器。\n      if (framesize >= 12) {\n        s->set_reg(s, 0x302C, 0xC0, 0xC0);\n        logPrint(\"[Camera] OV5640 IO drive 4x (high resolution, signal integrity)\");\n      } else {\n        s->set_reg(s, 0x302C, 0xC0, 0x00);\n        logPrint(\"[Camera] OV5640 IO drive 4x -> 1x (heat/power optimized)\");\n      }",
+    "tag": "高分辨率恢复 4x 驱动",
+    "line": 3382,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  config.fb_count = (framesize >= 12) ? 1 : 2;",
+    "new": "  // 高分辨率给 3 个帧缓冲：UXGA 帧大、SD 写入慢，单缓冲极易被 DMA 覆盖导致条带撕裂\n  config.fb_count = (framesize >= 12) ? 3 : 2;",
+    "tag": "高分辨率提升帧缓冲数",
+    "line": 3411,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "bool saveJpegFrameToFile(const String &path, camera_fb_t *fb) {",
+    "new": "// 按裸缓冲写文件：拍照时先把帧复制到私有缓冲，避免写 SD 期间被 DMA 覆盖\nbool saveJpegBufferToFile(const String &path, const uint8_t *buf, size_t len) {\n  if (!sdReady || !buf || len == 0) return false;\n\n  if (sdMutex) xSemaphoreTake(sdMutex, portMAX_DELAY);\n\n  File file = SD.open(path, FILE_WRITE);\n  if (!file) {\n    if (sdMutex) xSemaphoreGive(sdMutex);\n    return false;\n  }\n\n  size_t written = file.write(buf, len);\n\n  file.close();\n\n  if (sdMutex) xSemaphoreGive(sdMutex);\n\n  return written == len;\n}\n\nbool saveJpegFrameToFile(const String &path, camera_fb_t *fb) {",
+    "tag": "新增裸缓冲写文件",
+    "line": 3418,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "          if (fb) {\n            String path = makeFileName(\"/photos\", \"P\", \"jpg\");\n            if (saveJpegFrameToFile(path, fb)) {\n              File check = SD.open(path, FILE_READ);\n              size_t realSize = check ? check.size() : fb->len;\n              if (check) check.close();\n              lastPhotoPath = path;\n              lastPhotoSize = realSize;\n              photoDoneEventPending = true;\n              logPrintf(\"[PHOTO] saved: %s, size=%u bytes (framesize=%d quality=%d)\",\n                        path.c_str(),\n                        (unsigned int)realSize,\n                        photoSensor ? photoSensor->status.framesize : -1,\n                        photoSensor ? photoSensor->status.quality : -1);\n            } else {\n              logPrintf(\"[PHOTO] save failed: %s\", path.c_str());\n            }\n            esp_camera_fb_return(fb);\n          }",
+    "new": "          if (fb) {\n            // 关键：先把整帧复制到私有缓冲，再立刻释放相机缓冲。\n            // 直接把 fb->buf 写 SD（UXGA 约 225KB，需几百毫秒）期间，\n            // 传感器/DMA 已在写同一块缓冲 → 文件出现竖向条带/撕裂。\n            size_t photoLen = fb->len;\n            uint8_t *photoCopy = videoFrameBufferAcquire(photoLen);\n            bool okSave = false;\n\n            String path = makeFileName(\"/photos\", \"P\", \"jpg\");\n\n            if (photoCopy) {\n              memcpy(photoCopy, fb->buf, photoLen);\n              esp_camera_fb_return(fb);\n              fb = NULL;\n              okSave = saveJpegBufferToFile(path, photoCopy, photoLen);\n            } else {\n              logPrint(\"[PHOTO] no PSRAM for frame copy, write directly\");\n              okSave = saveJpegFrameToFile(path, fb);\n              esp_camera_fb_return(fb);\n              fb = NULL;\n            }\n\n            if (okSave) {\n              File check = SD.open(path, FILE_READ);\n              size_t realSize = check ? check.size() : photoLen;\n              if (check) check.close();\n              lastPhotoPath = path;\n              lastPhotoSize = realSize;\n              photoDoneEventPending = true;\n              logPrintf(\"[PHOTO] saved: %s, size=%u bytes (framesize=%d quality=%d)\",\n                        path.c_str(),\n                        (unsigned int)realSize,\n                        photoSensor ? photoSensor->status.framesize : -1,\n                        photoSensor ? photoSensor->status.quality : -1);\n            } else {\n              logPrintf(\"[PHOTO] save failed: %s\", path.c_str());\n            }\n          }",
+    "tag": "拍照先复制帧再写盘",
+    "line": 3445,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "void handleRoot() {\n  File file = SPIFFS.open(\"/index.html\", \"r\");\n  if (!file) {\n    server.send(404, \"text/plain\", \"index.html not found\");\n    return;\n  }\n  server.streamFile(file, \"text/html\");\n  file.close();\n}",
+    "new": "void handleRoot() {\n  File file = SPIFFS.open(\"/index.html\", \"r\");\n  if (!file) {\n    server.send(404, \"text/plain\", \"index.html not found\");\n    return;\n  }\n\n  // 禁止浏览器缓存首页：页面内容随固件一起更新，\n  // 不加这些头时浏览器会启发式缓存，导致\"改了网页刷新也看不到变化\"。\n  server.sendHeader(\"Cache-Control\", \"no-store, no-cache, must-revalidate, max-age=0\");\n  server.sendHeader(\"Pragma\", \"no-cache\");\n  server.sendHeader(\"Expires\", \"0\");\n\n  server.streamFile(file, \"text/html\");\n  file.close();\n}",
+    "tag": "首页禁缓存",
+    "line": 3511,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "// ====================== 无线/功耗配置接口 ======================",
+    "new": "// ====================== 版本 / 硬件信息 ======================\n// /version  固件构建时间与硬件信息，用于确认\"当前跑的是哪一版\"\nvoid handleVersion() {\n  String json = \"{\";\n  json += \"\\\"fw\\\":\\\"strain-606opt\\\",\";\n  json += \"\\\"built\\\":\\\"\" __DATE__ \" \" __TIME__ \"\\\",\";\n  json += \"\\\"sdk\\\":\\\"\" + String(ESP.getSdkVersion()) + \"\\\",\";\n  json += \"\\\"chip\\\":\\\"\" + String(ESP.getChipModel()) + \"\\\",\";\n  json += \"\\\"cpu_mhz\\\":\" + String(getCpuFrequencyMhz()) + \",\";\n  json += \"\\\"flash_mb\\\":\" + String(ESP.getFlashChipSize() / 1048576) + \",\";\n  json += \"\\\"psram_mb\\\":\" + String(ESP.getPsramSize() / 1048576) + \",\";\n  json += \"\\\"psram_free\\\":\" + String((unsigned int)ESP.getFreePsram()) + \",\";\n  json += \"\\\"heap_free\\\":\" + String((unsigned int)ESP.getFreeHeap()) + \",\";\n  json += \"\\\"uptime_s\\\":\" + String((unsigned long)(millis() / 1000));\n  json += \"}\";\n  server.send(200, \"application/json\", json);\n}\n\n// ====================== 无线/功耗配置接口 ======================",
+    "tag": "版本接口",
+    "line": 3543,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  server.on(\"/radio\", HTTP_GET, handleRadioConfig);",
+    "new": "  server.on(\"/radio\", HTTP_GET, handleRadioConfig);\n  server.on(\"/version\", HTTP_GET, handleVersion);",
+    "tag": "版本接口路由",
+    "line": 3567,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  json += \"\\\"stations\\\":\" + String(WiFi.softAPgetStationNum()) + \",\";",
+    "new": "  json += \"\\\"stations\\\":\" + String(WiFi.softAPgetStationNum()) + \",\";\n  // 资源与运行时长：排查长时间运行 / 内存泄漏时很有用\n  json += \"\\\"psram_free\\\":\" + String((unsigned int)ESP.getFreePsram()) + \",\";\n  json += \"\\\"heap_free\\\":\" + String((unsigned int)ESP.getFreeHeap()) + \",\";\n  json += \"\\\"uptime_s\\\":\" + String((unsigned long)(millis() / 1000)) + \",\";",
+    "tag": "cam 增加内存诊断",
+    "line": 3574,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  json += \"\\\"elapsed_ms\\\":\" + String(elapsed) + \",\";\n  json += \"\\\"actual_fps\\\":\" + String(currentActualFps, 2);",
+    "new": "  json += \"\\\"elapsed_ms\\\":\" + String(elapsed) + \",\";\n  json += \"\\\"duration_ms\\\":\" + String(videoDurationMs) + \",\";\n  json += \"\\\"actual_fps\\\":\" + String(currentActualFps, 2);",
+    "tag": "录像总时长字段",
+    "line": 3584,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "// ====================== 版本 / 硬件信息 ======================",
+    "new": "// ====================== 重启原因 / 崩溃统计 ======================\n// 说明：用 NVS 记录上电次数与异常重启次数，便于排查\"自己重启了\"这类现场问题。\n//       /version 里可查（reason / boots / crashes / last_crash）。\nString bootResetReasonText = \"unknown\";\nuint32_t bootCount = 0;\nuint32_t crashCount = 0;\nString bootLastCrashReason = \"none\";\n\nconst char *resetReasonToText(esp_reset_reason_t r) {\n  switch (r) {\n    case ESP_RST_POWERON:   return \"power-on(正常上电)\";\n    case ESP_RST_EXT:       return \"external-pin\";\n    case ESP_RST_SW:        return \"software(软重启)\";\n    case ESP_RST_PANIC:     return \"panic(程序崩溃)\";\n    case ESP_RST_INT_WDT:   return \"int-wdt(中断看门狗)\";\n    case ESP_RST_TASK_WDT:  return \"task-wdt(任务卡死)\";\n    case ESP_RST_WDT:       return \"wdt(看门狗)\";\n    case ESP_RST_DEEPSLEEP: return \"deep-sleep\";\n    case ESP_RST_BROWNOUT:  return \"brownout(电压过低)\";\n    case ESP_RST_SDIO:      return \"sdio\";\n    default:                return \"unknown\";\n  }\n}\n\nvoid BootStats_Init() {\n  esp_reset_reason_t r = esp_reset_reason();\n  bootResetReasonText = resetReasonToText(r);\n\n  preferences.begin(\"boot\", false);\n  bootCount = preferences.getUInt(\"boots\", 0) + 1;\n  crashCount = preferences.getUInt(\"crashes\", 0);\n  bootLastCrashReason = preferences.getString(\"lastcrash\", \"none\");\n\n  // 只有真正的异常重启才计入崩溃（正常上电/软重启不算）\n  const bool abnormal = (r == ESP_RST_PANIC || r == ESP_RST_INT_WDT ||\n                         r == ESP_RST_TASK_WDT || r == ESP_RST_WDT ||\n                         r == ESP_RST_BROWNOUT);\n  if (abnormal) {\n    crashCount++;\n    bootLastCrashReason = bootResetReasonText;\n    preferences.putString(\"lastcrash\", bootLastCrashReason);\n    preferences.putUInt(\"crashes\", crashCount);\n  }\n  preferences.putUInt(\"boots\", bootCount);\n  preferences.end();\n\n  earlyLogPrint(String(\"[BOOT] 第 \") + bootCount + \" 次启动 | 上次重启: \" +\n                bootResetReasonText + \" | 累计异常重启: \" + crashCount + \" 次\");\n}\n\n// ====================== 版本 / 硬件信息 ======================",
+    "tag": "重启原因统计",
+    "line": 3597,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  earlyLogPrint(\"<<<PROGRAM STARTED>>>\");",
+    "new": "  earlyLogPrint(\"<<<PROGRAM STARTED>>>\");\n  BootStats_Init();",
+    "tag": "启动统计调用",
+    "line": 3653,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "// ====================== 版本 / 硬件信息 ======================",
+    "new": "// ====================== 一键自检 ======================\n// /selftest  逐项检查外设，返回逐项结果（网页\"自检\"按钮调用）\nvoid handleSelfTest() {\n  String items = \"\";\n  int passCount = 0;\n  int failCount = 0;\n\n  auto addItem = [&](const char *name, bool ok, const String &detail) {\n    if (items.length()) items += \",\";\n    items += \"{\\\"name\\\":\\\"\";\n    items += name;\n    items += \"\\\",\\\"ok\\\":\";\n    items += (ok ? \"true\" : \"false\");\n    items += \",\\\"detail\\\":\\\"\";\n    items += detail;\n    items += \"\\\"}\";\n    if (ok) passCount++; else failCount++;\n  };\n\n  // 1. PSRAM\n  {\n    uint32_t total = ESP.getPsramSize();\n    bool ok = (total > 0 && ESP.getFreePsram() > 65536);\n    addItem(\"PSRAM\", ok, String(\"空闲 \") + (ESP.getFreePsram() / 1024) + \"KB / 共 \" +\n                              String(total / 1048576) + \"MB\");\n  }\n\n  // 2. 堆内存\n  addItem(\"堆内存\", ESP.getFreeHeap() > 20000,\n          String(ESP.getFreeHeap() / 1024) + \"KB 空闲\");\n\n  // 3. 芯片温度\n  {\n    float t = temperatureRead();\n    addItem(\"芯片温度\", t < 85.0f, String(t, 1) + \" ℃\");\n  }\n\n  // 4. SD 卡：写入 -> 读回校验 -> 删除\n  if (!sdReady) {\n    addItem(\"SD 卡\", false, \"未就绪（检查存储卡与接触）\");\n  } else if (videoRecording && videoFile) {\n    addItem(\"SD 卡\", true, \"就绪（录像中，跳过读写测试）\");\n  } else {\n    const char *probe = \"/selftest.tmp\";\n    const char *payload = \"selftest-0123456789\";\n    bool ok = false;\n    String detail = \"写入失败\";\n\n    File wf = SD.open(probe, FILE_WRITE);\n    if (wf) {\n      wf.write((const uint8_t *)payload, strlen(payload));\n      wf.close();\n\n      File rf = SD.open(probe, FILE_READ);\n      if (rf) {\n        String back = rf.readString();\n        rf.close();\n        ok = (back == payload);\n        detail = ok ? \"写入 / 读回校验通过\" : \"读回内容不一致\";\n      }\n      SD.remove(probe);\n    }\n    addItem(\"SD 卡\", ok, detail);\n  }\n\n  // 5. PCA9685（I2C 应答）\n  {\n    Wire.beginTransmission(PCA9685_ADDR);\n    bool ok = (Wire.endTransmission() == 0);\n    addItem(\"PCA9685 (0x40)\", ok, ok ? \"I2C 应答正常\" : \"无应答（检查 SDA/SCL/供电）\");\n  }\n\n  // 6. HX711 应变片\n  {\n    int32_t raw = 0;\n    bool ok = HX711_ReadRawOnce(raw, 250);\n    addItem(\"HX711 应变片\", ok, ok ? (String(\"原始值 \") + raw) : \"读取超时（检查接线/供电）\");\n  }\n\n  // 7. 电池电压\n  {\n    float v = readBatteryVoltage();\n    addItem(\"电池电压\", v > 3.0f, String(v, 2) + \" V\");\n  }\n\n  // 8. 麦克风\n  if (videoRecording) {\n    addItem(\"麦克风 (PDM)\", true, \"录像中，跳过测试\");\n  } else {\n    bool ok = initAudioMic();\n    String detail = ok ? \"I2S 已就绪\" : \"I2S 初始化失败\";\n\n    if (ok) {\n      int16_t buf[256];\n      size_t got = 0;\n      if (i2s_read(MIC_I2S_PORT, buf, sizeof(buf), &got, 200 / portTICK_PERIOD_MS) == ESP_OK &&\n          got >= 2) {\n        int peak = 0;\n        for (size_t i = 0; i < got / 2; i++) {\n          int v = buf[i] < 0 ? -buf[i] : buf[i];\n          if (v > peak) peak = v;\n        }\n        detail = String(\"采样正常，峰值 \") + peak;\n      } else {\n        detail = \"采样超时\";\n        ok = false;\n      }\n    }\n    addItem(\"麦克风 (PDM)\", ok, detail);\n  }\n\n  // 9. 摄像头\n  if (!cameraOn) {\n    addItem(\"摄像头\", true, \"待机中（未开启，已跳过）\");\n  } else {\n    camera_fb_t *fb = nullptr;\n    for (int i = 0; i < 3 && !fb; i++) {\n      fb = esp_camera_fb_get();\n      if (!fb) delay(80);\n    }\n\n    if (fb) {\n      addItem(\"摄像头\", true, String(fb->width) + \"x\" + String(fb->height) + \"，\" +\n                                String(fb->len / 1024) + \"KB\");\n      esp_camera_fb_return(fb);\n    } else {\n      addItem(\"摄像头\", false, \"取帧失败（可先关闭再开启摄像头）\");\n    }\n  }\n\n  String json = \"{\";\n  json += \"\\\"pass\\\":\" + String(passCount) + \",\";\n  json += \"\\\"fail\\\":\" + String(failCount) + \",\";\n  json += \"\\\"items\\\":[\" + items + \"]\";\n  json += \"}\";\n\n  server.sendHeader(\"Cache-Control\", \"no-store\");\n  server.send(200, \"application/json\", json);\n\n  logPrintf(\"[SELFTEST] pass=%d fail=%d\", passCount, failCount);\n}\n\n// ====================== 单个文件删除 ======================\n// /sd/delete?path=/photos/xxx.jpg   仅允许照片 / 视频 / 音频目录\nvoid handleSDDelete() {\n  if (!sdReady) {\n    server.send(500, \"application/json\", \"{\\\"ok\\\":false,\\\"error\\\":\\\"SD_NOT_READY\\\"}\");\n    return;\n  }\n\n  if (videoRecording && videoFile) {\n    server.send(409, \"application/json\", \"{\\\"ok\\\":false,\\\"error\\\":\\\"VIDEO_RECORDING\\\"}\");\n    return;\n  }\n\n  String path = server.arg(\"path\");\n  path.trim();\n\n  const bool allowed = path.startsWith(\"/photos/\") || path.startsWith(\"/videos/\") ||\n                       path.startsWith(\"/audio/\");\n\n  if (!allowed || path.indexOf(\"..\") >= 0) {\n    server.send(400, \"application/json\", \"{\\\"ok\\\":false,\\\"error\\\":\\\"INVALID_PATH\\\"}\");\n    return;\n  }\n\n  if (!SD.exists(path)) {\n    server.send(404, \"application/json\", \"{\\\"ok\\\":false,\\\"error\\\":\\\"NOT_FOUND\\\"}\");\n    return;\n  }\n\n  bool ok = SD.remove(path);\n\n  String json = \"{\";\n  json += \"\\\"ok\\\":\" + String(ok ? \"true\" : \"false\");\n  json += \",\\\"path\\\":\\\"\" + path + \"\\\"\";\n  json += \"}\";\n\n  logPrintf(\"[SD] deleted %s -> %s\", path.c_str(), ok ? \"ok\" : \"fail\");\n  server.send(ok ? 200 : 500, \"application/json\", json);\n}\n\n// ====================== 版本 / 硬件信息 ======================",
+    "tag": "自检与删除接口",
+    "line": 3661,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  server.on(\"/version\", HTTP_GET, handleVersion);",
+    "new": "  server.on(\"/version\", HTTP_GET, handleVersion);\n  server.on(\"/selftest\", HTTP_GET, handleSelfTest);\n  server.on(\"/sd/delete\", HTTP_ANY, handleSDDelete);",
+    "tag": "自检与删除路由",
+    "line": 3849,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  json += \"\\\"uptime_s\\\":\" + String((unsigned long)(millis() / 1000));\n  json += \"}\";\n  server.send(200, \"application/json\", json);\n}\n\n// ====================== 无线/功耗配置接口 ======================",
+    "new": "  json += \"\\\"uptime_s\\\":\" + String((unsigned long)(millis() / 1000)) + \",\";\n  json += \"\\\"reset_reason\\\":\\\"\" + bootResetReasonText + \"\\\",\";\n  json += \"\\\"boots\\\":\" + String(bootCount) + \",\";\n  json += \"\\\"crashes\\\":\" + String(crashCount) + \",\";\n  json += \"\\\"last_crash\\\":\\\"\" + bootLastCrashReason + \"\\\"\";\n  json += \"}\";\n  server.send(200, \"application/json\", json);\n}\n\n// ====================== 无线/功耗配置接口 ======================",
+    "tag": "version 补重启信息",
+    "line": 3858,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "String makeFileName(const char *dir, const char *prefix, const char *ext) {\n  char path[64];\n  snprintf(path, sizeof(path), \"%s/%s_%08lu.%s\", dir, prefix, (unsigned long)millis(), ext);\n  return String(path);\n}",
+    "new": "// ---------- 顺序编号命名（photo1.jpg / video1.avi …）----------\n// 上次用到第几号：photo 与 video 各一个，0 表示\"还没初始化，需要扫描目录\"\nuint32_t fileIndexPhoto = 0;\nuint32_t fileIndexVideo = 0;\n\n// 扫描目录，解析出\"前缀 + 数字\"形式文件名的最大编号（photo12.jpg -> 12）\nuint32_t scanMaxFileIndex(const char *dir, const char *prefix) {\n  uint32_t maxIdx = 0;\n\n  File d = SD.open(dir);\n  if (!d || !d.isDirectory()) {\n    return 0;\n  }\n\n  const size_t plen = strlen(prefix);\n\n  for (File f = d.openNextFile(); f; f = d.openNextFile()) {\n    if (f.isDirectory()) {\n      f.close();\n      continue;\n    }\n\n    String name = f.name();\n    f.close();\n\n    const int slash = name.lastIndexOf('/');\n    if (slash >= 0) {\n      name = name.substring(slash + 1);\n    }\n\n    if (!name.startsWith(prefix)) {\n      continue;\n    }\n\n    uint32_t idx = 0;\n    bool hasDigit = false;\n\n    for (size_t i = plen; i < name.length(); i++) {\n      const char c = name[i];\n      if (c < '0' || c > '9') break;\n      idx = idx * 10 + (uint32_t)(c - '0');\n      hasDigit = true;\n    }\n\n    if (hasDigit && idx > maxIdx) {\n      maxIdx = idx;\n    }\n  }\n\n  d.close();\n  return maxIdx;\n}\n\n// 取下一个编号：NVS 记录与目录已有最大编号取较大者 +1\nuint32_t nextFileIndex(const char *dir, const char *prefix, const char *nvsKey,\n                       uint32_t &cache) {\n  if (cache == 0) {\n    preferences.begin(\"files\", true);\n    const uint32_t stored = preferences.getUInt(nvsKey, 0);\n    preferences.end();\n\n    const uint32_t maxExisting = scanMaxFileIndex(dir, prefix);\n    cache = (stored > maxExisting ? stored : maxExisting) + 1;\n  } else {\n    cache++;\n  }\n\n  preferences.begin(\"files\", false);\n  preferences.putUInt(nvsKey, cache);\n  preferences.end();\n\n  return cache;\n}\n\n// 清空目录后调用：编号回到 1\nvoid resetFileIndex(bool photos, bool videos) {\n  preferences.begin(\"files\", false);\n  if (photos) {\n    fileIndexPhoto = 0;\n    preferences.putUInt(\"photo\", 0);\n  }\n  if (videos) {\n    fileIndexVideo = 0;\n    preferences.putUInt(\"video\", 0);\n  }\n  preferences.end();\n}\n\nString makeFileName(const char *dir, const char *prefix, const char *ext) {\n  const bool isPhoto = (strcmp(dir, \"/photos\") == 0);\n\n  uint32_t &cache = isPhoto ? fileIndexPhoto : fileIndexVideo;\n  const char *nvsKey = isPhoto ? \"photo\" : \"video\";\n\n  const uint32_t idx = nextFileIndex(dir, prefix, nvsKey, cache);\n\n  char path[64];\n  snprintf(path, sizeof(path), \"%s/%s%lu.%s\", dir, prefix, (unsigned long)idx, ext);\n  return String(path);\n}",
+    "tag": "顺序编号命名",
+    "line": 3887,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "makeFileName(\"/videos\", \"V\", \"avi\")",
+    "new": "makeFileName(\"/videos\", \"video\", \"avi\")",
+    "tag": "视频命名调用",
+    "line": 3996,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "            String path = makeFileName(\"/photos\", \"P\", \"jpg\");",
+    "new": "            String path = makeFileName(\"/photos\", \"photo\", \"jpg\");",
+    "tag": "照片命名调用",
+    "line": 4002,
+    "required": 1
+  },
+  {
+    "target": "cpp_text",
+    "old": "  if (target == \"photos\") {\n    deleted = deleteDirContents(\"/photos\");\n    SD.mkdir(\"/photos\");\n  } else if (target == \"videos\") {\n    deleted = deleteDirContents(\"/videos\");\n    SD.mkdir(\"/videos\");\n  } else {",
+    "new": "  if (target == \"photos\") {\n    deleted = deleteDirContents(\"/photos\");\n    SD.mkdir(\"/photos\");\n    resetFileIndex(true, false);      // 清空后照片编号从 1 重新开始\n  } else if (target == \"videos\") {\n    deleted = deleteDirContents(\"/videos\");\n    SD.mkdir(\"/videos\");\n    resetFileIndex(false, true);      // 清空后视频编号从 1 重新开始\n  } else {",
+    "tag": "清空后重置编号",
+    "line": 4009,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "    const resolutionSelect = document.getElementById(\"resolutionSelect\");\n    resolutionSelect.addEventListener(\"change\", () => {\n      const val = resolutionSelect.value;\n\n      fetch(\"/camera/config?framesize=\" + val)\n        .then(refreshLogs)\n        .catch(e => log(\"分辨率设置失败: \" + e));\n    });",
+    "new": "    const resolutionSelect = document.getElementById(\"resolutionSelect\");\n    resolutionSelect.addEventListener(\"change\", () => {\n      const val = resolutionSelect.value;\n\n      if (cameraToggleLock) return;\n      cameraToggleLock = true;\n\n      log(\"正在切换分辨率，视频流会短暂中断…\");\n\n      // 关键：先断开 MJPEG 长连接，避免设备端在拉流状态下重配帧缓冲把 fb_get 卡死\n      stopCameraStreamConnection();\n\n      // 设备端会主动掐掉流连接，这里只需很短的时间让 TCP 断开即可（原来盲等 300ms）\n      setTimeout(() => {\n        fetch(\"/camera/config?framesize=\" + val + \"&ts=\" + Date.now(), { cache: \"no-store\" })\n          .then(r => r.text())\n          .then(msg => {\n            log(msg || \"分辨率已切换\");\n            refreshLogs();\n\n            // 设备端在响应里回报了实际切换耗时（switch_ms=…），据此决定何时重连，\n            // 取代原来固定盲等 900ms 的做法（合计约 1.2~1.5s 黑屏）。\n            const m = /switch_ms=(\\d+)/.exec(msg || \"\");\n            const switchMs = m ? parseInt(m[1], 10) : 250;\n            const waitMs = Math.min(1500, Math.max(150, switchMs + 150));\n\n            setTimeout(() => {\n              startCameraStreamConnection();\n              cameraToggleLock = false;\n              log(\"视频流已重新连接\");\n            }, waitMs);\n          })\n          .catch(e => {\n            log(\"分辨率设置失败: \" + e);\n            // 失败也要把流接回来并解锁，避免界面卡死在\"切换中\"\n            setTimeout(() => {\n              startCameraStreamConnection();\n              cameraToggleLock = false;\n            }, 300);\n          });\n      }, 50);\n    });",
+    "tag": "分辨率切换前端逻辑",
+    "line": 4299,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "          <div class=\"servo-title-side servo-title-right\">\n            脉宽: <span id=\"servoUsValue\">--</span> μs\n          </div>",
+    "new": "          <div class=\"servo-title-side servo-title-right\">\n            <!-- 原为\"脉宽\"显示，按要求改为舵机受力状态切换按钮 -->\n            <button type=\"button\" id=\"servoHoldBtn\" class=\"servo-hold-btn\"\n                    onclick=\"toggleServoHold()\" title=\"切换舵机受力状态\">卸力</button>\n          </div>",
+    "tag": "舵机按钮替换脉宽显示",
+    "line": 4304,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "    const servoUsValue = document.getElementById(\"servoUsValue\");",
+    "new": "    // 原脉宽显示元素已替换为\"卸力/限位\"按钮（servoHoldBtn）",
+    "tag": "移除脉宽元素引用",
+    "line": 4316,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "          if (data.pulse_us !== undefined) {\n            servoUsValue.innerText = data.pulse_us;\n          }",
+    "new": "          // 舵机受力状态：released = true 表示已卸力（PWM 关闭）\n          if (data.released !== undefined) {\n            servoReleased = (data.released === true || data.released === \"true\");\n            updateServoHoldButton();\n          }",
+    "tag": "状态处理改为读取 released",
+    "line": 4322,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "          servoMmValue.innerText = \"--\";\n          servoUsValue.innerText = \"--\";",
+    "new": "          servoMmValue.innerText = \"--\";",
+    "tag": "失败分支移除脉宽元素",
+    "line": 4334,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "    function updateServoStatus() {",
+    "new": "    // ===== 舵机\"卸力 / 限位\"切换（替换原脉宽显示）=====\n    let servoReleased = false;\n\n    function updateServoHoldButton() {\n      const btn = document.getElementById(\"servoHoldBtn\");\n      if (!btn) return;\n\n      if (servoReleased) {\n        // 当前已卸力：按钮提示点击可恢复限位\n        btn.innerText = \"限位\";\n        btn.classList.add(\"released\");\n        btn.title = \"当前：已卸力（PWM 关闭，舵机不受力）—— 点击恢复限位\";\n      } else {\n        // 当前限位中：按钮提示点击可卸力\n        btn.innerText = \"卸力\";\n        btn.classList.remove(\"released\");\n        btn.title = \"当前：限位中（保持位置并受力）—— 点击卸力\";\n      }\n    }\n\n    function toggleServoHold() {\n      const cmd = servoReleased ? \"on\" : \"off\";\n\n      // 注意：ESP32 的 WebServer 只识别\"带值\"的查询参数，\n      // 裸写的 /servo?off 不会命中分支，必须写成 /servo?off=1。\n      fetch(\"/servo?\" + cmd + \"=1&ts=\" + Date.now(), { cache: \"no-store\" })\n        .then(res => res.text())\n        .then(msg => {\n          log(\"舵机: \" + (msg || cmd));\n          updateServoStatus();\n        })\n        .catch(e => log(\"舵机操作失败: \" + e.message));\n    }\n\n    function updateServoStatus() {",
+    "tag": "舵机卸力按钮 JS",
+    "line": 4341,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "/* 视频填满视频区：cover 裁切，绝不留黑边（比例不变形，边缘裁掉） */\n.left img,\n.mobile-video-slot #stream {\n  width: 100%;\n  height: 100%;\n  max-height: none;\n  object-fit: cover;\n}",
+    "new": "/* 视频填满视频区：cover 裁切，绝不留黑边（比例不变形，边缘裁掉） */\n.left img,\n.mobile-video-slot #stream {\n  width: 100%;\n  height: 100%;\n  max-height: none;\n  object-fit: cover;\n}\n\n/* ===== 拍照模式：按钮占满原格（不折行），模式指示缩为右上角小徽标 ===== */\n.media-btn-row .photo-cell {\n  position: relative;      /* 徽标定位基准 */\n  width: 100%;\n  min-width: 0;\n}\n\n.media-btn-row .photo-cell #btnPhoto {\n  /* 字号 / 内边距 / 圆角 / 居中：全部交给与邻居共用的那套规则\n     （见上方 .media-btn-row > button, .media-btn-row .photo-cell #btnPhoto） */\n  width: 100%;\n  white-space: nowrap;     /* 关键：不允许\"拍 / 照\"折成两行 */\n  padding-right: 26px;     /* 仅额外留出右上角徽标的位置 */\n}\n\n.media-btn-row .photo-cell #btnPhotoMode {\n  position: absolute;\n  top: 50%;\n  right: 3px;\n  transform: translateY(-50%);\n  z-index: 2;\n  width: auto;             /* 关键：否则会被 .small-btn 的 width:100% 撑满整格 */\n  min-width: 0;\n  min-height: 0;\n  height: 16px;\n  padding: 0 3px;\n  font-size: 9px;\n  line-height: 14px;\n  letter-spacing: 0;\n  white-space: nowrap;\n  border-radius: 8px;\n  color: #5b6b6f;\n  border: 1px solid #c9d6d9;\n  background: #eef3f4;\n}\n\n.media-btn-row .photo-cell #btnPhotoMode.mode-hq {\n  color: #ffffff;\n  border-color: #2f7d4f;\n  background: #2f7d4f;\n}\n\n/* ===== 舵机\"卸力 / 限位\"切换按钮（替换原脉宽显示）===== */\n.servo-hold-btn {\n  min-width: 62px;\n  padding: 3px 10px;\n  font-size: 12px;\n  font-weight: bold;\n  border-radius: 10px;\n  border: 1px solid #2f7d4f;\n  background: #2f7d4f;\n  color: #ffffff;\n  cursor: pointer;\n  transition: background .15s ease, border-color .15s ease, filter .15s ease;\n}\n\n.servo-hold-btn:hover { filter: brightness(1.12); }\n.servo-hold-btn:active { transform: scale(0.97); }\n\n/* 已卸力状态：橙色提示 */\n.servo-hold-btn.released {\n  background: #c26a1a;\n  border-color: #c26a1a;\n}",
+    "tag": "拍照模式徽标 CSS",
+    "line": 4381,
+    "required": 1,
+    "preseed": true
+  },
+  {
+    "target": "html_text",
+    "old": "    function updateServoStatus() {",
+    "new": "    // ===== 摄像头状态自动同步：避免\"画面在播却显示已关闭\" =====\n    function syncCameraState() {\n      // 拍照（尤其高清）期间设备端会重建摄像头/短暂改变状态，\n      // 此时若按状态去隐藏视频节点或显示遮罩，就会把冻结的帧清成黑屏，故跳过。\n      if (photoStatusTimer) return;\n\n      fetch(\"/camera/status?ts=\" + Date.now(), { cache: \"no-store\" })\n        .then(res => res.text())\n        .then(state => {\n          const st = String(state).trim().toLowerCase();\n          const on = (st === \"on\");\n          const starting = (st === \"starting\");\n\n          const msg = document.getElementById(\"cameraOffMsg\");\n          if (msg) msg.style.display = on ? \"none\" : \"block\";\n\n          const btn = document.getElementById(\"btnCameraPower\");\n          if (btn) {\n            if (starting) {\n              btn.innerText = \"启动中...\";\n              btn.disabled = true;\n            } else {\n              btn.disabled = false;\n              btn.innerText = on ? \"关闭\" : \"开启\";\n              btn.classList.toggle(\"paused\", !on);\n            }\n          }\n\n          if (on !== cameraOn) {\n            cameraOn = on;\n            if (on) {\n              updateFocusStatus();\n            } else {\n              updateFocusUi({ camera_on: false });\n            }\n          }\n        })\n        .catch(() => {});\n    }\n\n    function updateServoStatus() {",
+    "tag": "摄像头状态同步函数",
+    "line": 4459,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "      setInterval(updateBatteryStatus, 5000);\n      setInterval(updateSDStatus, 5000);\n      setInterval(updateFocusStatus, 3000);",
+    "new": "      setInterval(updateBatteryStatus, 5000);\n      setInterval(updateSDStatus, 5000);\n      // 摄像头状态自动纠偏：自动待机 / 自动唤醒 / 分辨率切换后，遮罩与按钮都能跟上\n      setInterval(syncCameraState, 5000);\n      applyPhotoModeUi();            // 拍照模式下拉的状态显示\n      setInterval(updateFocusStatus, 3000);",
+    "tag": "定时同步摄像头状态",
+    "line": 4505,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "            setTimeout(() => {\n              startCameraStreamConnection();\n              cameraToggleLock = false;\n              log(\"视频流已重新连接\");\n            }, waitMs);",
+    "new": "            setTimeout(() => {\n              startCameraStreamConnection();\n              cameraToggleLock = false;\n              // 切换过程中遮罩/按钮状态可能已漂移，这里立刻按设备真实状态纠偏\n              syncCameraState();\n              log(\"视频流已重新连接\");\n            }, waitMs);",
+    "tag": "切换后同步状态",
+    "line": 4518,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "    <img id=\"stream\" src=\"http://192.168.4.1:81/stream\" alt=\"Camera Stream\" crossorigin=\"anonymous\" />",
+    "new": "    <!-- src 由 JS 在摄像头开启时设置：避免关闭状态下去请求 81 端口而显示破图图标 -->\n    <img id=\"stream\" alt=\"\" crossorigin=\"anonymous\" style=\"display:none;\" />",
+    "tag": "视频 img 去掉硬编码 src/alt",
+    "line": 4544,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "    function stopCameraStreamConnection() {\n      const oldStream = document.getElementById(\"stream\");\n      if (!oldStream || !oldStream.parentNode) return;\n\n      // 先移除 src，通知浏览器终止当前图片流请求\n      oldStream.removeAttribute(\"src\");\n\n      // 再替换整个 img 节点，强制释放手机浏览器可能残留的 MJPEG TCP 连接\n      const newStream = document.createElement(\"img\");\n      newStream.id = \"stream\";\n      newStream.alt = \"Camera Stream\";\n      newStream.crossOrigin = \"anonymous\";\n\n      oldStream.parentNode.replaceChild(newStream, oldStream);\n    }",
+    "new": "    function stopCameraStreamConnection() {\n      const oldStream = document.getElementById(\"stream\");\n      if (!oldStream || !oldStream.parentNode) return;\n\n      // 先移除 src，通知浏览器终止当前图片流请求\n      oldStream.removeAttribute(\"src\");\n      // 隐藏节点：避免浏览器渲染\"破图图标 + alt 文字\"占位\n      oldStream.style.display = \"none\";\n\n      // 再替换整个 img 节点，强制释放手机浏览器可能残留的 MJPEG TCP 连接\n      const newStream = document.createElement(\"img\");\n      newStream.id = \"stream\";\n      newStream.alt = \"\";                     // 不留文字占位\n      newStream.crossOrigin = \"anonymous\";\n      newStream.style.display = \"none\";       // 接流成功前保持隐藏\n\n      oldStream.parentNode.replaceChild(newStream, oldStream);\n    }",
+    "tag": "停流时隐藏 img",
+    "line": 4551,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "    function startCameraStreamConnection() {\n      const stream = document.getElementById(\"stream\");\n      if (!stream) return;\n\n      // 时间戳避免手机浏览器复用上一次异常的 MJPEG 请求\n      stream.src = \"http://192.168.4.1:81/stream?t=\" + Date.now();\n    }",
+    "new": "    function startCameraStreamConnection() {\n      const stream = document.getElementById(\"stream\");\n      if (!stream) return;\n\n      // 先显示再设置 src：这样即使首帧还在路上，也不会出现破图/文字占位\n      stream.style.display = \"\";\n\n      // 时间戳避免手机浏览器复用上一次异常的 MJPEG 请求\n      stream.src = \"http://192.168.4.1:81/stream?t=\" + Date.now();\n    }",
+    "tag": "起流时显示 img",
+    "line": 4588,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "          const msg = document.getElementById(\"cameraOffMsg\");\n          if (msg) msg.style.display = on ? \"none\" : \"block\";",
+    "new": "          const msg = document.getElementById(\"cameraOffMsg\");\n          if (msg) msg.style.display = on ? \"none\" : \"block\";\n\n          // 关闭状态：隐藏视频 <img>，避免出现\"破图图标 + Camera Stream\"占位\n          const streamImg = document.getElementById(\"stream\");\n          if (streamImg) {\n            if (!on) {\n              streamImg.removeAttribute(\"src\");\n              streamImg.style.display = \"none\";\n            } else if (!streamImg.getAttribute(\"src\")) {\n              // 摄像头是开着的但没有流（例如曾被手动停流），自动补接一次\n              startCameraStreamConnection();\n            } else {\n              streamImg.style.display = \"\";\n            }\n          }",
+    "tag": "同步时隐藏/恢复视频 img",
+    "line": 4609,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "<button type=\"button\" class=\"small-btn\" id=\"btnPhoto\" onclick=\"takePhoto()\">拍照</button>",
+    "new": "<div class=\"photo-cell\">\n                  <button type=\"button\" class=\"small-btn\" id=\"btnPhoto\" onclick=\"takePhoto()\" title=\"拍照（当前：高清拍照）\">拍照</button>\n                  <button type=\"button\" class=\"small-btn photo-mode-btn mode-hq\" id=\"btnPhotoMode\" onclick=\"cyclePhotoMode()\" title=\"点击切换：高清拍照 ⇄ 快速拍照\">▸高</button>\n                </div>",
+    "tag": "网页高清拍照开关",
+    "line": 4631,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "      fetch(\"/photo\")\n        .then(res => parseJsonOrText(res).then(data => ({ ok: res.ok, data })))",
+    "new": "      const hq = (photoMode === \"hq\");\n      if (hq) {\n        photoHqPending = true;\n        // 高清拍照设备端会重建摄像头（流会中断），这里保持节点不动，\n        // 画面就冻结在拍照前的最后一帧，不会黑屏。\n        log(\"高清拍照中…（画面已冻结在上一帧，拍完自动恢复）\");\n      }\n\n      fetch(\"/photo\" + (hq ? \"?hq=1\" : \"\"))\n        .then(res => parseJsonOrText(res).then(data => ({ ok: res.ok, data })))",
+    "tag": "网页拍照带高清参数",
+    "line": 4640,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "    function startPhotoStatusPolling() {\n      if (photoStatusTimer) return;",
+    "new": "    let photoHqPending = false;\n\n    function startPhotoStatusPolling() {\n      if (photoStatusTimer) return;",
+    "tag": "高清拍照待重连标志",
+    "line": 4656,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "            if (data.done && data.path && Number(data.size) > 0) {\n              log(\"拍照完成: \" + data.path +\n                  \"，大小 \" + formatBytes(Number(data.size)));\n\n              updateSDStatus();\n              listPhotos(false);",
+    "new": "            if (data.done && data.path && Number(data.size) > 0) {\n              log(\"拍照完成: \" + data.path +\n                  \"，大小 \" + formatBytes(Number(data.size)) +\n                  (data.hq ? \"（高清）\" : \"\"));\n\n              // 高清拍照会临时切换分辨率、设备端要重建摄像头，流必然中断。\n              // 关键：这里**不替换 <img> 节点**，让它自然停在\"拍照前的最后一帧\"（不黑屏），\n              // 拍完只把流重新接上即可。\n              if (photoHqPending) {\n                photoHqPending = false;\n                setTimeout(() => { startCameraStreamConnection(); syncCameraState(); }, 250);\n              }\n\n              updateSDStatus();\n              listPhotos(false);",
+    "tag": "高清拍照完成后重连视频流",
+    "line": 4666,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "    function startPhotoStatusPolling() {",
+    "new": "    // ===== 拍照模式（高清 / 快速）：一个窄按钮，点一下切换一次 =====\n    let photoMode = \"hq\";            // 默认高清（清晰度优先）\n    try {\n      const savedPhotoMode = localStorage.getItem(\"photoMode\");\n      if (savedPhotoMode === \"normal\" || savedPhotoMode === \"hq\") photoMode = savedPhotoMode;\n    } catch (e) { /* 隐私模式下忽略存储 */ }\n\n    function applyPhotoModeUi() {\n      const btn = document.getElementById(\"btnPhoto\");\n      const modeBtn = document.getElementById(\"btnPhotoMode\");\n      const isHq = (photoMode === \"hq\");\n\n      if (btn) {\n        btn.title = isHq\n          ? \"拍照（当前：高清拍照 UXGA，约 3~5 秒）\"\n          : \"拍照（当前：快速拍照，用当前分辨率）\";\n      }\n\n      if (modeBtn) {\n        // 只改文字与颜色，宽度恒定 → 不会挤动布局\n        modeBtn.innerText = isHq ? \"▸高\" : \"▸快\";\n        modeBtn.title = isHq\n          ? \"当前：高清拍照（点击切换到快速拍照）\"\n          : \"当前：快速拍照（点击切换到高清拍照）\";\n        modeBtn.classList.toggle(\"mode-hq\", isHq);\n      }\n    }\n\n    function cyclePhotoMode() {\n      photoMode = (photoMode === \"hq\") ? \"normal\" : \"hq\";\n      try { localStorage.setItem(\"photoMode\", photoMode); } catch (e) {}\n      applyPhotoModeUi();\n      log(photoMode === \"hq\"\n        ? \"拍照模式：高清拍照（UXGA 1600x1200 + 自动对焦，约 3~5 秒）\"\n        : \"拍照模式：快速拍照（当前分辨率，约 0.2 秒）\");\n    }\n\n    function startPhotoStatusPolling() {",
+    "tag": "拍照模式下拉逻辑",
+    "line": 4691,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "/* ===== 拍照模式：按钮占满原格（不折行），模式指示缩为右上角小徽标 ===== */",
+    "new": "/* ===== 让\"文件列表\"与同排三个按钮尺寸、字重完全一致 ===== */\n/* 原 .media-details summary 自带 min-width:112px / font-size:12px / box-shadow，\n   在 4 列 grid 里会比其它按钮更宽更高，这里统一覆盖。 */\n.media-btn-row .media-details {\n  width: 100%;\n  min-width: 0;\n  margin: 0;\n  display: block;\n}\n\n.media-btn-row .media-details summary {\n  width: 100%;\n  min-width: 0;              /* 覆盖 .media-details-inline / summary 的 min-width:112px */\n  margin: 0;\n  box-shadow: none;          /* 与 .small-btn 保持一致 */\n  font-weight: 400;          /* 与同排按钮一致（原为 600，显得更大更粗） */\n  /* <button> 默认不继承页面字体（渲染为 Arial），而 <summary> 会继承 Segoe UI，\n     字体族不同会让同样字号看起来不一样大，这里显式对齐到按钮的字体 */\n  font-family: Arial, \"Segoe UI\", sans-serif;\n  list-style: none;\n  /* 字号 / 内边距 / 圆角 / 居中同样交给共用规则 */\n}\n\n/* ===== 拍照模式：按钮占满原格（不折行），模式指示缩为右上角小徽标 ===== */",
+    "tag": "文件列表按钮尺寸统一",
+    "line": 4734,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "    function startCameraStreamConnection() {",
+    "new": "    // ===== 视频流看门狗：画面长时间完全不变（卡死）时自动重连 =====\n    let streamWatchStrikes = 0;\n    let streamWatchLastSig = \"\";\n    let streamWatchCooldownUntil = 0;\n\n    function streamWatchdog() {\n      const img = document.getElementById(\"stream\");\n\n      // 没在推流 / 正在显示静态快照时不干预\n      if (!img || !img.naturalWidth || !img.src || img.src.indexOf(\"data:\") === 0) {\n        streamWatchStrikes = 0;\n        streamWatchLastSig = \"\";\n        return;\n      }\n\n      if (Date.now() < streamWatchCooldownUntil) return;\n\n      try {\n        const c = document.createElement(\"canvas\");\n        c.width = 32;\n        c.height = 18;\n        const x = c.getContext(\"2d\");\n        x.drawImage(img, 0, 0, 32, 18);\n\n        const d = x.getImageData(0, 0, 32, 18).data;\n        let sig = 0;\n        for (let i = 0; i < d.length; i += 4) {\n          sig = (sig * 31 + d[i] + d[i + 1] * 3 + d[i + 2] * 7) | 0;\n        }\n        const sigText = String(sig);\n\n        if (sigText === streamWatchLastSig) {\n          streamWatchStrikes++;\n          if (streamWatchStrikes >= 3) {          // 约 15 秒画面完全没变化\n            streamWatchStrikes = 0;\n            streamWatchCooldownUntil = Date.now() + 30000;   // 30 秒冷却，避免反复重连\n            log(\"视频流似乎已卡住，正在自动重连…\");\n            startCameraStreamConnection();\n            syncCameraState();\n          }\n        } else {\n          streamWatchStrikes = 0;\n          streamWatchLastSig = sigText;\n        }\n      } catch (e) { /* 取不到像素就跳过本次检测 */ }\n    }\n\n    function startCameraStreamConnection() {",
+    "tag": "视频流看门狗",
+    "line": 4918,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "      setInterval(syncCameraState, 5000);",
+    "new": "      setInterval(syncCameraState, 5000);\n      setInterval(streamWatchdog, 5000);        // 画面卡死自愈",
+    "tag": "看门狗定时器",
+    "line": 4971,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "            if (data.recording) {\n              const fpsText = Number(data.actual_fps || 0).toFixed(1);\n              videoStatusValue.innerText = \"录制中 \" + fpsText + \"fps\";",
+    "new": "            if (data.recording) {\n              const fpsText = Number(data.actual_fps || 0).toFixed(1);\n              const elapsedS = Number(data.elapsed_ms || 0) / 1000;\n              const totalS = Number(data.duration_ms || 0) / 1000;\n              const leftS = Math.max(0, totalS - elapsedS);\n\n              videoStatusValue.innerText = totalS > 0\n                ? \"录制中 \" + fpsText + \"fps · 剩 \" + leftS.toFixed(0) + \"s\"\n                : \"录制中 \" + fpsText + \"fps\";",
+    "tag": "录像进度显示",
+    "line": 4978,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "            <option value=\"12\">SXGA (1280x1024)</option>\n            <option value=\"13\">UXGA (1600x1200)</option>",
+    "new": "            <option value=\"12\">SXGA (1280x1024) · 推流很慢</option>\n            <option value=\"13\">UXGA (1600x1200) · 推流很慢 / 拍照用</option>",
+    "tag": "分辨率标注",
+    "line": 4994,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "          if (typeof data === \"object\" && data.ready !== undefined) {\n            if (data.ready) {",
+    "new": "          if (typeof data === \"object\" && data.ready !== undefined) {\n            // SD 未就绪时直接禁用拍照/录像，避免\"点了才报错\"\n            const sdOk = !!data.ready;\n            const btnPhotoEl = document.getElementById(\"btnPhoto\");\n            const btnVideoEl = document.getElementById(\"btnVideoToggle\");\n            if (btnPhotoEl) btnPhotoEl.disabled = !sdOk;\n            if (btnVideoEl) btnVideoEl.disabled = !sdOk;\n\n            if (data.ready) {",
+    "tag": "SD 未就绪禁用按钮",
+    "line": 5002,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "/* ===== 全局按钮微调：高度与字号略微加大（置于最后以确保生效）===== */",
+    "new": "/* 禁用态按钮（例如 SD 卡未就绪时的拍照 / 录像） */\nbutton:disabled,\n.small-btn:disabled {\n  opacity: 0.45;\n  cursor: not-allowed;\n}\n\n/* ===== 全局按钮微调：高度与字号略微加大（置于最后以确保生效）===== */",
+    "tag": "禁用态样式",
+    "line": 5017,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "    <div id=\"cameraOffMsg\">摄像头已关闭</div>",
+    "new": "    <div id=\"cameraOffMsg\">摄像头已关闭</div>\n\n    <!-- 视频全屏：手机/电脑上都方便看清画面 -->\n    <button type=\"button\" id=\"btnStreamFullscreen\" onclick=\"toggleStreamFullscreen()\" title=\"全屏查看视频（按 Esc 退出）\">⛶ 全屏</button>",
+    "tag": "全屏按钮标记",
+    "line": 5034,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "    // ===== 视频流看门狗：画面长时间完全不变（卡死）时自动重连 =====",
+    "new": "    // ===== 视频全屏 =====\n    function toggleStreamFullscreen() {\n      const area = document.querySelector(\".left\");\n\n      if (!area) return;\n\n      if (document.fullscreenElement) {\n        document.exitFullscreen();\n        return;\n      }\n\n      const request = area.requestFullscreen || area.webkitRequestFullscreen;\n\n      if (request) {\n        request.call(area).catch(() => log(\"该浏览器不支持全屏\"));\n      } else {\n        log(\"该浏览器不支持全屏\");\n      }\n    }\n\n    // ===== 视频流看门狗：画面长时间完全不变（卡死）时自动重连 =====",
+    "tag": "全屏 JS",
+    "line": 5043,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "/* 禁用态按钮（例如 SD 卡未就绪时的拍照 / 录像） */",
+    "new": "/* 视频区右上角的\"全屏\"按钮：默认隐藏，鼠标移到视频区才出现 */\n#btnStreamFullscreen {\n  position: absolute;\n  top: 8px;\n  right: 8px;\n  z-index: 20;\n  min-height: 0;\n  height: 26px;\n  padding: 0 10px;\n  font-size: 12px;\n  color: #ffffff;\n  border: 1px solid rgba(255, 255, 255, 0.45);\n  border-radius: 6px;\n  background: rgba(0, 0, 0, 0.45);\n  cursor: pointer;\n  opacity: 0;\n  pointer-events: none;\n  transition: opacity 0.18s ease;\n}\n\n/* 鼠标移入视频区（或按钮拿到键盘焦点）时淡入 */\n.left:hover #btnStreamFullscreen,\n#btnStreamFullscreen:focus,\n#btnStreamFullscreen:focus-visible {\n  opacity: 1;\n  pointer-events: auto;\n}\n\n/* 触摸屏没有 hover，保持常显，否则点不到 */\n@media (hover: none) {\n  #btnStreamFullscreen {\n    opacity: 1;\n    pointer-events: auto;\n  }\n}\n\n#btnStreamFullscreen:hover {\n  background: rgba(0, 0, 0, 0.65);\n}\n\n/* 全屏时让视频铺满 */\n.left:fullscreen {\n  width: 100vw;\n  height: 100vh;\n  background: #000;\n}\n\n.left:fullscreen #stream {\n  width: 100%;\n  height: 100%;\n  object-fit: contain;\n}\n\n/* 禁用态按钮（例如 SD 卡未就绪时的拍照 / 录像） */",
+    "tag": "全屏按钮样式",
+    "line": 5069,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "    .left {\n      flex: 1;\n      display: flex;\n      align-items: center;\n      justify-content: center;\n      overflow: hidden;\n      background: #000;\n    }",
+    "new": "    .left {\n      position: relative;      /* 供视频区右上角的\"全屏\"按钮定位 */\n      flex: 1;\n      display: flex;\n      align-items: center;\n      justify-content: center;\n      overflow: hidden;\n      background: #000;\n    }",
+    "tag": "left 定位基准",
+    "line": 5130,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "        <button type=\"button\" class=\"small-btn log-clear-btn\" onclick=\"clearLog()\">清空</button>",
+    "new": "        <button type=\"button\" class=\"small-btn log-selftest-btn\" onclick=\"runSelfTest()\"\n                title=\"检查各外设并把结果打印到日志\">自检</button>\n        <button type=\"button\" class=\"small-btn log-clear-btn\" onclick=\"clearLog()\">清空</button>",
+    "tag": "自检按钮标记",
+    "line": 5155,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "    function listPhotos(showLog = false) {",
+    "new": "    // ===== 一键自检：结果直接打印到日志区 =====\n    function runSelfTest() {\n      const btn = document.querySelector(\".log-selftest-btn\");\n      if (btn) btn.disabled = true;\n\n      log(\"———— 开始自检 ————\");\n\n      fetch(\"/selftest?ts=\" + Date.now(), { cache: \"no-store\" })\n        .then(res => parseJsonOrText(res).then(data => ({ ok: res.ok, data })))\n        .then(({ ok, data }) => {\n          if (!ok || typeof data !== \"object\" || !Array.isArray(data.items)) {\n            throw new Error(typeof data === \"string\" ? data : \"SELFTEST_FAILED\");\n          }\n\n          data.items.forEach(item => {\n            log((item.ok ? \"✓ \" : \"✗ \") + item.name + \"：\" + item.detail);\n          });\n\n          log(\"———— 自检结束：\" + data.pass + \" 项正常\" +\n              (data.fail ? \"，\" + data.fail + \" 项异常 ✗\" : \"，全部正常 ✓\") + \" ————\");\n        })\n        .catch(e => log(\"自检失败: \" + e.message))\n        .finally(() => { if (btn) btn.disabled = false; });\n    }\n\n    // ===== 删除单个文件（二次确认）=====\n    function deleteMediaFile(path) {\n      const name = String(path).split(\"/\").pop();\n\n      if (!confirm(\"确认删除 \" + name + \" 吗？该操作不可恢复。\")) {\n        return;\n      }\n\n      fetch(\"/sd/delete?path=\" + encodeURIComponent(path), { method: \"POST\" })\n        .then(res => parseJsonOrText(res).then(data => ({ ok: res.ok, data })))\n        .then(({ ok, data }) => {\n          if (!ok || (data && data.ok === false)) {\n            throw new Error(typeof data === \"string\"\n              ? data\n              : (data && data.error) || \"DELETE_FAILED\");\n          }\n\n          log(\"已删除 \" + name);\n          updateMediaFileLists();\n        })\n        .catch(e => log(\"删除失败: \" + e.message));\n    }\n\n    function listPhotos(showLog = false) {",
+    "tag": "自检与删除 JS",
+    "line": 5163,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "      files.forEach(path => {\n        const name = path.split(\"/\").pop();\n        const url = \"/sd/file?path=\" + encodeURIComponent(path);\n        const safeName = escapeHtml(name);\n\n        if (path.endsWith(\".jpg\") || path.endsWith(\".jpeg\")) {\n          html += `<a href=\"${url}\" target=\"_blank\" rel=\"noopener\">📷 查看 ${safeName}</a>`;\n        } else if (path.endsWith(\".mjpeg\") || path.endsWith(\".avi\")) {\n          html += `<a href=\"${url}\" download=\"${safeName}\">🎬 下载 ${safeName}</a>`;\n        } else {\n          html += `<a href=\"${url}\" download=\"${safeName}\">${icon} 下载 ${safeName}</a>`;\n        }\n      });",
+    "new": "      files.forEach(path => {\n        const name = path.split(\"/\").pop();\n        const url = \"/sd/file?path=\" + encodeURIComponent(path);\n        const safeName = escapeHtml(name);\n\n        let linkHtml;\n\n        if (path.endsWith(\".jpg\") || path.endsWith(\".jpeg\")) {\n          linkHtml = `<a href=\"${url}\" target=\"_blank\" rel=\"noopener\">📷 查看 ${safeName}</a>`;\n        } else if (path.endsWith(\".mjpeg\") || path.endsWith(\".avi\")) {\n          linkHtml = `<a href=\"${url}\" download=\"${safeName}\">🎬 下载 ${safeName}</a>`;\n        } else {\n          linkHtml = `<a href=\"${url}\" download=\"${safeName}\">${icon} 下载 ${safeName}</a>`;\n        }\n\n        // 每行右侧一个小按钮删除该文件（带二次确认）\n        html += `<div class=\"media-file-row\">${linkHtml}` +\n                `<button type=\"button\" class=\"media-file-del\" title=\"删除该文件\" ` +\n                `onclick=\"deleteMediaFile(decodeURIComponent('${encodeURIComponent(path)}'))\">✕</button>` +\n                `</div>`;\n      });",
+    "tag": "文件行删除按钮",
+    "line": 5217,
+    "required": 1
+  },
+  {
+    "target": "html_text",
+    "old": "/* 日志清空按钮最终覆盖 */",
+    "new": "/* 日志区左侧\"自检\"按钮：与右侧\"清空\"完全对称 */\n.log-selftest-btn{\n  position:absolute!important;\n  top:50%!important;\n  left:8px!important;\n  transform:translateY(-50%)!important;\n  min-width:36px!important;\n  height:22px!important;\n  padding:0 5px!important;\n  margin:0!important;\n  font-size:10px!important;\n  line-height:22px!important;\n  display:flex!important;\n  align-items:center!important;\n  justify-content:center!important;\n}\n\n/* 手机横屏下与\"清空\"同步缩小 */\n@media screen and (max-width: 932px) and (max-height: 500px) {\n  .log-selftest-btn {\n    min-width: 30px !important;\n    width: 30px !important;\n    height: 16px !important;\n    padding: 0 3px !important;\n    left: 3px !important;\n    font-size: 7.5px !important;\n    line-height: 16px !important;\n  }\n}\n\n/* 文件行：左侧链接占满，右侧删除按钮固定宽度 */\n.media-file-row {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n}\n\n.media-file-row > a {\n  flex: 1 1 auto;\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.media-file-del {\n  flex: 0 0 auto;\n  min-width: 0;\n  width: 20px;\n  height: 20px;\n  min-height: 0;\n  padding: 0;\n  font-size: 11px;\n  line-height: 1;\n  color: #b3261e;\n  border: 1px solid rgba(179, 38, 30, 0.35);\n  border-radius: 4px;\n  background: transparent;\n  cursor: pointer;\n}\n\n.media-file-del:hover {\n  color: #ffffff;\n  background: #b3261e;\n}\n\n/* 日志清空按钮最终覆盖 */",
+    "tag": "自检与删除样式",
+    "line": 5255,
+    "required": 1
+  }
+]
